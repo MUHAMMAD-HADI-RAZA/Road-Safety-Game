@@ -1,0 +1,61 @@
+name: Lint
+# Ruff lints and checks the formatting of the Python; Biome does both for the browser JavaScript.
+# Warnings fail the job (`npm run lint` is `biome ci --error-on-warnings .`).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint and format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # (two commits, so the changelog step below can compare a pull request's merge commit
+          # with the base it merges into)
+          fetch-depth: 2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      # (findings also annotate the lines they are on in a pull request's changed files)
+      - name: Lint Python
+        run: uv run --locked ruff check --output-format=github
+      - name: Check Python formatting
+        run: uv run --locked ruff format --check
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+      # Biome's version comes from package-lock.json, which Dependabot keeps up to date.
+      - name: Install Biome
+        run: npm ci
+      - name: Lint and check formatting of JavaScript
+        run: npm run lint -- --reporter=github
+      # Static checks that need no server and take seconds: imports that would break only when a
+      # page or a Node check loads them, and the repository rules AGENTS.md and the docs state
+      # (scripts/import_graph.mjs, scripts/check_repo.mjs). Findings annotate their lines.
+      - name: Check imports and the headless layer
+        run: node scripts/import_graph.mjs --check --github
+      - name: Check repository rules
+        run: >
+          node --experimental-default-type=module scripts/check_repo.mjs --github
+          --summary "$GITHUB_STEP_SUMMARY"
+      # A change a user would notice adds its line under Unreleased in CHANGELOG.md (ROADMAP 5.7).
+      # Report-only: a notice or a warning on the pull request, never a failed check. HEAD is the
+      # pull request's merge commit, whose first parent is the base branch.
+      - name: Changelog line
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: node scripts/changelog.mjs --pr-line --base HEAD^1 --github

@@ -1,0 +1,41 @@
+# Secrets: the app refuses to write .env unless this line is here.
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Node (Biome only; versions pinned in package.json and package-lock.json)
+node_modules/
+
+# Saved decision snapshots are local scratch; commit chosen ones on purpose with `git add -f`.
+data/snapshots/*.json
+
+# Your LLM endpoints (keys stay in .env; the committed template is data/llm-endpoints.example.json).
+data/llm-endpoints.json
+# Your decision-model endpoints (template: data/decision-endpoints.example.json).
+data/decision-endpoints.json
+
+# Benchmark runs are local results; commit a baseline on purpose with `git add -f`.
+data/runs/
+
+# Raw OSM downloads are a local cache. Curated processed map packs are committed.
+data/maps/*.osm.xml
+data/maps/*.layers-pending
+
+# Local scratch
+.ref-repos/
+.shots/
+.DS_Store
+.demo-site/
+
+# Claude Code machine-local files
+.claude/settings.local.json
+.claude/worktrees/
+
+# Secrets and local-only files
+*.pem
+*.key

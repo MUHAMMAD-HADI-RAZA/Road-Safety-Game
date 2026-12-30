@@ -1,0 +1,131 @@
+name: Published recording replay drift
+on:
+  schedule:
+    - cron: '34 9 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One drift report at a time: a manual run started during the scheduled one waits for it, so the two
+# never replay the same tapes side by side and halve each other's runner time.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  tapes:
+    name: List the published tapes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.tapes.outputs.matrix }}
+      count: ${{ steps.tapes.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find every published tape
+        id: tapes
+        run: |
+          matrix=$(python3 scripts/report_replay_drift.py matrix)
+          count=$(jq -er '.include | select(type == "array") | length' <<< "$matrix")
+          {
+            echo "matrix=$matrix"
+            echo "count=$count"
+          } >> "$GITHUB_OUTPUT"
+          # (the tapes, their drive counts, Node versions and published revisions, or the empty notice)
+          python3 scripts/report_replay_drift.py matrix --markdown >> "$GITHUB_STEP_SUMMARY"
+
+  replay:
+    name: ${{ matrix.tape }}
+    needs: tapes
+    if: needs.tapes.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    # (45 min on Namespace's runners; GitHub's standard runner is about twice as slow)
+    timeout-minutes: 90
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.tapes.outputs.matrix) }}
+    env:
+      TAPE: ${{ matrix.tape }}
+      REPLAY_RUNNER: ${{ matrix.runner }}
+      DRIVE_COUNT: ${{ matrix.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: report
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Replay on main
+        id: main-replay
+        working-directory: report
+        run: |
+          mkdir -p "$RUNNER_TEMP/replay-verdicts"
+          python3 scripts/report_replay_drift.py run . "$TAPE" "$REPLAY_RUNNER" "$DRIVE_COUNT" main \
+            --json > "$RUNNER_TEMP/replay-verdicts/main.tmp" &&
+            mv "$RUNNER_TEMP/replay-verdicts/main.tmp" "$RUNNER_TEMP/replay-verdicts/verdict-main.json"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: published
+        if: ${{ !cancelled() && (success() || steps.main-replay.outcome == 'failure') }}
+        with:
+          persist-credentials: false
+          path: published
+          ref: ${{ matrix.tree }}
+      - name: Replay on the published revision
+        if: ${{ !cancelled() && steps.published.outcome == 'success' }}
+        working-directory: report
+        run: |
+          mkdir -p "$RUNNER_TEMP/replay-verdicts"
+          python3 scripts/report_replay_drift.py run ../published "$TAPE" "$REPLAY_RUNNER" "$DRIVE_COUNT" published \
+            --json > "$RUNNER_TEMP/replay-verdicts/published.tmp" &&
+            mv "$RUNNER_TEMP/replay-verdicts/published.tmp" "$RUNNER_TEMP/replay-verdicts/verdict-published.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: replay-verdict-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/replay-verdicts/verdict-*.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14
+
+  evidence:
+    name: Replay evidence
+    needs: [tapes, replay]
+    if: ${{ !cancelled() && needs.tapes.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: replay-verdict-*
+          path: verdicts
+      - name: Reconcile the saved replay evidence
+        id: reconcile
+        run: |
+          mkdir -p verdicts
+          python3 scripts/replay_evidence.py verdicts --main-commit "$GITHUB_SHA" \
+            --json --summary "$RUNNER_TEMP/replay-evidence.md" > replay-evidence.json
+          cat "$RUNNER_TEMP/replay-evidence.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Plan recovery for individual drives
+        run: |
+          python3 scripts/replay_recovery.py verdicts --main-commit "$GITHUB_SHA" \
+            --json --summary "$RUNNER_TEMP/replay-recovery.md" > replay-recovery.tmp
+          mv replay-recovery.tmp replay-recovery.json
+          cat "$RUNNER_TEMP/replay-recovery.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.reconcile.outcome == 'success' }}
+        with:
+          name: replay-evidence
+          path: |
+            replay-evidence.json
+            replay-recovery.json
+          overwrite: true
+          retention-days: 90

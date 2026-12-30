@@ -1,0 +1,130 @@
+// The prompt every LLM endpoint driver (`llm:<name>`) receives. Edit this file to change it; reload
+// the page to apply. The Inspect JSON drawer shows the exact messages and the model's reply.
+//
+// What the model gets: the same decision state Jev sees (state.js: the car, road, signals, traffic,
+// pedestrians, and every eligible manoeuvre with its simulated 3-second outcome), the same
+// plain-language situation rules, the definitions of "drive" and "stop", and the ids it may answer
+// with. What it returns: one JSON object such as {"motion": "drive", "candidate": "keep_lane_target"}.
+// The server parses the reply leniently and rejects ids that were not offered (jev/llm.py).
+//
+// On the guarded track every offered manoeuvre has already passed the shared safety filter, so the model
+// only chooses among safe options; on the open track (brain/tracks.js) those that failed a road-rule
+// check are offered too, flagged. The controller and emergency brake still run underneath it.
+//
+// Lessons from tuning Jev's wording:
+//  * Models take wording literally. Say *when* each option is correct instead of hinting.
+//  * Hand over computed targets (target_speed, vs_target, outcome) instead of expecting arithmetic.
+//  * Keep the system message identical between calls so providers can cache it.
+
+import {
+  characterCount,
+  chatChoices,
+  invalidRequest,
+  isObject,
+  MAX_CHAT_CHARS,
+  own,
+  QUESTION_FIELDS,
+  questionIds,
+} from "./model-contract.js";
+import { situationClauses } from "./state.js";
+// (each registered feature's line, at its place: sim/features/index.js)
+import { promptLines } from "../sim/features/index.js";
+
+// What the candidates were checked for: on the guarded track every check, on the open track the collision
+// check alone, with the road-rule checks' findings shown as flags (brain/tracks.js).
+const GUARDED_CHECKS =
+  "Every manoeuvre in `candidates` already passed a 3-second collision and road-rule check against the objects the car can see. All of them are allowed; your job is to choose the one that best fits `driving_style` and `situation`. Unseen objects and later changes are still possible.";
+const OPEN_CHECKS =
+  'Every manoeuvre in `candidates` already passed a 3-second collision check against the objects the car can see, but not the road rules: one whose `outcome` begins "flagged:" broke a road rule in its 3-second prediction, and the outcome says which. Your job is to choose the one that best fits `driving_style` and `situation`; the drive is judged on what the car does. Unseen objects and later changes are still possible.';
+
+const systemPrompt = (CHECKED) => `
+${promptLines("introduction")}
+${promptLines("restrictions")}${promptLines("headlights")}You are the driving policy of a car in a city traffic simulator. Several times a second you receive what the car's sensors observe and the manoeuvres it can make next, and you choose one.
+
+${CHECKED}
+
+The input is JSON:
+- Units are metres, m/s and seconds. \`right\` and \`ahead\` are relative to the car; a negative \`ahead\` is behind it.
+- \`situation\` lists the rules that apply right now, in plain language. Follow them.
+- \`observed.car.target_speed\` is the speed the car should be heading for, already computed from the speed limit, curves, signals, the car ahead, weather and stopping room. \`observed.car.target_reason\` says why.
+- Each candidate: \`steer\` and \`speed\` say what it does. \`end_speed\` is its speed after 3 s. \`vs_target\` compares that speed with target_speed ("at target", "below target", "above target" or "stopped"). \`progress_m\` is the distance it covers in 3 s. \`max_decel\` and \`max_lateral_accel\` measure comfort; smaller is smoother. \`min_clearance_m\` is its closest approach to any object. \`lane\` is where the car ends up relative to the centre of the lane it is in or moving into. \`outcome\` summarises the prediction.
+- \`observed.lanes\` appears on streets with several lanes in the car's direction: the lane the car is in, the lane its route uses, the gaps in the lanes beside it, and \`return_within_m\` while the car is outside its route's lane.
+
+How to choose \`candidate\`:
+${promptLines("amberDecision")}- Choose \`stop_at_line\` when \`situation\` says the car must stop at a line ahead: a red or unseen signal, a yellow signal whose \`intersection.amber.stop\` is true (or, without that field, one it can stop for safely), a stop sign whose stop is not completed, an all-way stop where it is not the car's turn, or a roundabout yield line with ring traffic.
+- Choose \`stop_for_pedestrian\` when a pedestrian is crossing ahead of the car.${promptLines("pedestrian")}
+- Choose \`stop_for_oncoming\` when \`situation\` says the car is turning left and oncoming traffic has the right of way.
+- Choose \`stop_for_cyclist\` when \`situation\` says the car is turning right and a cyclist on its right has the right of way.
+${promptLines("afterRightHook")}${promptLines("buses")}- Choose \`stop_at_crosswalk\` when \`situation\` says a vehicle in the next lane is stopped at a crosswalk ahead: never pass it until the car has stopped and looked.
+${promptLines("afterCrosswalk")}${promptLines("beforeMerge")}${promptLines("beforeParking")}${promptLines("parking")}${promptLines("afterParking")}${promptLines("afterParkingAdvice")}- Choose \`wait_short_of_junction\` when \`situation\` says traffic past the next signal leaves no room for the car beyond the junction: even on a green, never enter a junction the car cannot clear. Keep the car at the line until there is room for all of it past the junction.
+${promptLines("beforeRunner")}${promptLines("streetHazards")}${promptLines("driveways")}${promptLines("snowbanks")}${promptLines("junctions")}${promptLines("rearTraffic")}${promptLines("beforeSchoolBus")}${promptLines("schoolBuses")}- In a school or playground zone (\`speed_zone\`), keep to its limit while it is in effect: prefer a candidate whose \`end_speed\` is at or below \`car.target_speed\`.
+${promptLines("beforeBusLanes")}${promptLines("reservedLane")}${promptLines("afterBusLanes")}${promptLines("afterGlare")}${promptLines("hiddenHazards")}${promptLines("nearbySpecial")}${promptLines("afterPlow")}- At an all-way stop, vehicles go in the order they stopped at their lines; \`intersection.priority.your_turn\` says whether it is the car's turn.
+${promptLines("afterAllWay")}- At a two-way stop, or a junction without a sign or signal, \`intersection.give_way\` says whether the way is clear. Choose \`stop_at_line\` or \`wait_to_give_way\` when \`situation\` says the car must give way, and \`creep_to_look\` when it says to creep forward to look.
+- Under an advance green (\`intersection.advance\`: a flashing green, or a green left arrow), \`intersection.signal\` is already the light for the way the car goes. A green left arrow is for left turns only: going straight or right, the car's light is red, and it waits for its own green even while the cars turning left beside it go. When \`intersection.advance.protected_left\` is true, oncoming traffic is held on red and the car turns left without waiting for it.
+${promptLines("beforeRightOnRed")}- At a red light where \`situation\` says the car may turn right on red now, the candidate at target turns; \`stop_at_line\` waits for the green instead. Both are allowed.
+- Choose \`stop_at_destination\` when \`situation\` says the destination is within reach.
+- Choose a \`change_left_*\` or \`change_right_*\` candidate (a full lane change) only when \`situation\` says it passes a slower vehicle ahead, moves the car over away from a vehicle stopped at the roadside, returns the car to its route's lane or moves it into the lane its route takes for a turn. A candidate whose \`steer\` begins "continue into" finishes a lane change already under way; choose one whose \`steer\` begins "move back" only when no "continue into" candidate is offered.
+- Otherwise choose the candidate whose \`vs_target\` is "at target" and whose \`lane\` is "centered". When none is at target, choose the one whose \`end_speed\` is closest to target_speed without being above it.
+- Choose a candidate that shifts left or right only when it gives clearly more \`min_clearance_m\` from a parked car, an open door, a cyclist or a person, and its \`outcome\` is "clear".
+- Choose \`hard_brake\` only when something is blocking the path right in front of the car and no stop_* candidate is offered.
+- When the car is off the road or off its route (candidates named creep_* or reverse), choose the one that heads back toward the lane.
+- Where the route makes a U-turn, choose \`turn_around\` (a three-point turn) when it is offered, and keep choosing it until the car is round.
+${promptLines("afterTurnaround")}
+How to choose \`motion\` (only when \`answer\` asks for it): \`motion_options\` explains when each value is correct. "drive" includes slowing down and rolling up to a line, pedestrian or destination that is still ahead. "stop" means holding completely still right now.
+
+How to choose \`route\` (only when \`answer\` asks for it): the car has left its planned route and \`route_options\` describes the routes from here. Choose the one whose summary best fits \`driving_style\`; when unsure, choose the first.
+
+Reply with one JSON object and nothing else. Use exactly the keys listed in \`answer\`, each with one of the listed values, for example {"motion": "drive", "candidate": "keep_lane_target"}.`;
+
+export const SYSTEM_PROMPT = systemPrompt(GUARDED_CHECKS);
+export const OPEN_SYSTEM_PROMPT = systemPrompt(OPEN_CHECKS);
+const GUARDED_SYSTEM_CHARS = characterCount(SYSTEM_PROMPT);
+const OPEN_SYSTEM_CHARS = characterCount(OPEN_SYSTEM_PROMPT);
+
+// Returns { messages, expect }. `expect` lists the values the model may answer with; the server
+// uses it for structured output (when the endpoint supports it) and to validate the reply.
+export function buildLlmPrompt(snap, request) {
+  const { state = {}, questions = {} } = request;
+  if (!isObject(state)) invalidRequest("state must be an object");
+  const asked = new Set(questionIds(questions));
+  const expect = {};
+  for (const [id, field] of Object.entries(QUESTION_FIELDS)) {
+    if (asked.has(id)) expect[field] = chatChoices(questions, id);
+  }
+  // `units` lives in the system message; candidates and route options are listed separately below.
+  const { driving_style, units, candidates = [], rejected, route_options, ...observed } = state;
+  const input = { driving_style, situation: snap ? situationClauses(snap, { track: request.track }) : [], observed };
+  if (expect.candidate) {
+    if (!Array.isArray(candidates)) invalidRequest("state.candidates must be an array for a candidate question");
+    const offered = new Set(expect.candidate);
+    const seen = new Set();
+    input.candidates = candidates.filter((candidate) => {
+      const id = own(candidate, "id");
+      if (!offered.has(id)) return false;
+      if (seen.has(id)) invalidRequest(`duplicate candidate observation for ${id}`);
+      seen.add(id);
+      return true;
+    });
+    for (const id of offered) if (!seen.has(id)) invalidRequest(`missing candidate observation for ${id}`);
+  }
+  if (expect.motion) input.motion_options = questions.motion.criteria;
+  if (expect.route) input.route_options = questions.route.criteria;
+  input.answer = expect;
+  const open = request.track === "open";
+  const system = open ? OPEN_SYSTEM_PROMPT : SYSTEM_PROMPT;
+  let user;
+  try {
+    user = JSON.stringify(input);
+  } catch {
+    invalidRequest("LLM decision state cannot be encoded as JSON");
+  }
+  const total = (open ? OPEN_SYSTEM_CHARS : GUARDED_SYSTEM_CHARS) + characterCount(user);
+  if (total > MAX_CHAT_CHARS) invalidRequest(`LLM prompt has ${total} characters (limit ${MAX_CHAT_CHARS})`);
+  return {
+    messages: [
+      { role: "system", content: system },
+      { role: "user", content: user },
+    ],
+    expect,
+  };
+}

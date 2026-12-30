@@ -1,0 +1,930 @@
+// The exact JSON sent to Jev, and the questions. Numbers are rounded, labels are computed in code,
+// and only fields relevant to the situation are included. This is what the JSON panel shows.
+
+import { r1 } from "../common.js";
+import { speedVsTarget } from "./candidates.js";
+import { STOP_ZONE_M } from "../sim/signals.js";
+import { current as weather } from "../sim/weather.js";
+import { CLEARING_M, waitsItsTurn } from "./sensors.js";
+import { ZONE_HOURS, ZONE_NAMES } from "../sim/speed-zones.js";
+import { extraRedTurn, featureMotion, signalDecision, hooks, junctionPlan } from "../sim/features/index.js";
+import { flagText } from "./tracks.js";
+
+// The registered features' decision state and wording (sim/features/index.js), each where that feature's
+// own code used to be.
+const INTERSECTION_MODEL_FIELDS = hooks("intersectionModelFields", "beforeCrossTraffic");
+const GREEN_SIGNAL_CLAUSES = hooks("greenSignalClause");
+const SIGNAL_CLAUSES = hooks("signalClause");
+const YELLOW_SIGNAL_CLAUSES = hooks("yellowSignalClause");
+const AFTER_CROSS_TRAFFIC = hooks("intersectionModelFields", "afterCrossTraffic");
+const STATE = {
+  buses: hooks("state", "buses"),
+  afterCrosswalk: hooks("state", "afterCrosswalk"),
+  beforeParking: hooks("state", "beforeParking"),
+  beforeRoadConstraints: hooks("state", "beforeRoadConstraints"),
+  beforeMerge: hooks("state", "beforeMerge"),
+  signal: hooks("state", "signal"),
+  afterFollowing: hooks("state", "afterFollowing"),
+  afterParking: hooks("state", "afterParking"),
+  beforePlow: hooks("state", "beforePlow"),
+  nearbySpecial: hooks("state", "nearbySpecial"),
+  afterPlow: hooks("state", "afterPlow"),
+  restrictions: hooks("state", "restrictions"),
+  afterCalming: hooks("state", "afterCalming"),
+  driveways: hooks("state", "driveways"),
+  beforeRunner: hooks("state", "beforeRunner"),
+  streetHazards: hooks("state", "streetHazards"),
+  junctions: hooks("state", "junctions"),
+  rearTraffic: hooks("state", "rearTraffic"),
+  afterRearTraffic: hooks("state", "afterRearTraffic"),
+  beforeTurnaround: hooks("state", "beforeTurnaround"),
+  parking: hooks("state", "parking"),
+  blindSpots: hooks("state", "blindSpots"),
+  destination: hooks("state", "destination"),
+};
+const ACTIVE_OUTCOME = hooks("activeOutcome");
+const OUTCOME_BY_ID = hooks("outcome", "ids"),
+  LANE_CHANGE_OUTCOME = hooks("outcome", "laneChange"),
+  SLOW_OUTCOME = hooks("slowOutcome", "lane"),
+  SLOW_OUTCOME_LAST = hooks("slowOutcome");
+const CLAUSE = {
+  buses: hooks("clause", "buses"),
+  afterCrosswalk: hooks("clause", "afterCrosswalk"),
+  stopStart: hooks("clause", "stopStart"),
+  signal: hooks("clause", "signal"),
+  beforeParking: hooks("clause", "beforeParking"),
+  afterJunctionBox: hooks("clause", "afterJunctionBox"),
+  afterClosure: hooks("clause", "afterClosure"),
+  afterParking: hooks("clause", "afterParking"),
+  afterPassing: hooks("clause", "afterPassing"),
+  following: hooks("clause", "following"),
+  restrictions: hooks("clause", "restrictions"),
+  afterCalming: hooks("clause", "afterCalming"),
+  beforeCalming: hooks("clause", "beforeCalming"),
+  driveways: hooks("clause", "driveways"),
+  beforeRunner: hooks("clause", "beforeRunner"),
+  streetHazards: hooks("clause", "streetHazards"),
+  ice: hooks("clause", "ice"),
+  rearTraffic: hooks("clause", "rearTraffic"),
+  afterRearTraffic: hooks("clause", "afterRearTraffic"),
+  beforeFollowing: hooks("clause", "beforeFollowing"),
+  parking: hooks("clause", "parking"),
+  blindSpots: hooks("clause", "blindSpots"),
+  destination: hooks("clause", "destination"),
+};
+const HOLD_STILL = {
+  buses: hooks("holdStill", "buses"),
+  afterCrosswalk: hooks("holdStill", "afterCrosswalk"),
+  beforeParking: hooks("holdStill", "beforeParking"),
+  beforeMerge: hooks("holdStill", "beforeMerge"),
+  afterFlagger: hooks("holdStill", "afterFlagger"),
+  driveways: hooks("holdStill", "driveways"),
+  beforeRunner: hooks("holdStill", "beforeRunner"),
+  late: hooks("holdStill", "late"),
+  afterLate: hooks("holdStill", "afterLate"),
+  parking: hooks("holdStill", "parking"),
+  destination: hooks("holdStill", "destination"),
+};
+const PEDESTRIAN_HANDLERS = hooks("handlesPedestrian");
+const RETURN_CLAUSES = hooks("returnClause");
+const SUPPRESS_FOLLOWING_CLAUSE = hooks("suppressFollowingClause");
+const DRIVE_CRITERIA = hooks("driveCriterion");
+const DESTINATION_DRIVE_CRITERIA = hooks("driveCriterion", "destination");
+const ARRIVAL_CRITERIA = hooks("arrivalCriterion");
+const QUESTIONS = hooks("questions");
+// The situation's wording from a list of clause hooks, each a sentence, a list of them, or nothing.
+const pushClauses = (out, list, snap) => {
+  for (const clause of list) {
+    const x = clause(snap);
+    if (Array.isArray(x)) out.push(...x);
+    else if (x) out.push(x);
+  }
+};
+// The first answer a list of hooks gives, or null.
+const firstOf = (list, ...args) => {
+  for (const h of list) {
+    const x = h(...args);
+    if (x) return x;
+  }
+  return null;
+};
+
+export const DEFAULT_STYLE =
+  "cautious city driver: obeys limits, stops fully at stop signs, keeps a safe gap, smooth steering, takes turns slowly";
+const PREAMBLE =
+  "You are the driving policy of a car in city traffic. Obey traffic controls and drive as described in `driving_style`.";
+
+const gapLabel = (gap, closing) =>
+  gap < 4 || (closing > 0 && gap / closing < 1.5) ? "dangerous" : gap < 8 ? "short" : gap < 25 ? "comfortable" : "far";
+const laneLabel = (d) =>
+  Math.abs(d) < 0.3
+    ? "centered"
+    : Math.abs(d) < 0.8
+      ? `slightly ${d > 0 ? "right" : "left"}`
+      : `far ${d > 0 ? "right" : "left"}`;
+const distLabel = (m) => (m < STOP_ZONE_M ? "at" : m < 25 ? "close" : m < 60 ? "approaching" : "far");
+// Past a stop sign's line, where the stop is no longer owed (candidates.js) and may be forgotten: a left
+// turn keeps the sign in view through the junction, after the car's stop memory has moved on.
+const pastStopLine = (i) => i.control === "stop" && !i.stop_completed && i.bumper_to_line_m <= -CLEARING_M;
+const speedVsLimit = (v, limit) => (v > limit + 0.5 ? "over" : v > limit - 1 ? "at" : "under");
+const laneName = (index, count) =>
+  count === 2
+    ? index === 0
+      ? "left"
+      : "right"
+    : index === 0
+      ? "left"
+      : index === count - 1
+        ? "right"
+        : count === 3
+          ? "middle"
+          : `lane ${index + 1} from the left`;
+const RIGHT_OF_WAY = {
+  equal: "no sign: give way to traffic from the right",
+  minor: "no sign: give way to the larger road",
+  major: "no sign: the car's road has the right of way",
+};
+const passing = (snap) =>
+  snap.lane && Object.values(snap.lane.sides).find((side) => side.offer === "pass" && side.gap_ok);
+
+export function toJevState(snap, candidates, meta = {}, style = DEFAULT_STYLE) {
+  if (!snap?.ego) throw new TypeError("toJevState needs a sensing snapshot (buildSnapshot)");
+  if (!Array.isArray(candidates)) throw new TypeError("toJevState needs the list of simulated manoeuvres");
+  const { ego, limit } = snap;
+  const leftHandTraffic = snap.route?.map?.drivingSide === "left";
+  const prioritySide = leftHandTraffic ? "left" : "right";
+  const crossingTurn = leftHandTraffic ? "right" : "left";
+  const state = {
+    driving_style: style,
+    traffic_side: leftHandTraffic ? "left-hand traffic" : "right-hand traffic",
+    units: "meters, m/s, seconds. right/ahead are relative to the car; negative ahead is behind.",
+    car: { speed: r1(ego.v), limit: r1(limit), speed_vs_limit: speedVsLimit(ego.v, limit) },
+  };
+  if (snap.target) {
+    state.car.target_speed = r1(snap.target.v);
+    state.car.target_reason = snap.target.reasons.length ? snap.target.reasons.join(", ") : "speed limit";
+    state.car.speed_vs_target = speedVsTarget(ego.v, snap.target.v);
+  }
+  if (snap.visibility)
+    state.visibility = {
+      range_m: snap.visibility.range_m,
+      ...(snap.visibility.clear_path_m !== undefined ? { clear_path_m: r1(snap.visibility.clear_path_m) } : {}),
+      safe_speed_mps: r1(snap.visibility.safe_speed_mps),
+      building_occlusion: true,
+      note: "Traffic and signal phases are observed only within range and line of sight. Unseen traffic may exist.",
+    };
+  if (snap.roadside?.length)
+    state.roadside = snap.roadside.map((o) => ({ ...o, right: r1(o.right), ahead: r1(o.ahead) }));
+  if (snap.nav) {
+    state.nav = {
+      next_turn: snap.nav.next_turn,
+      turn_in_m: r1(snap.nav.turn_in_m),
+      remaining_m: r1(snap.nav.remaining_m),
+      destination: { right: r1(snap.nav.destination.right), ahead: r1(snap.nav.destination.ahead) },
+      on_route: snap.onRoute,
+    };
+    if (snap.nav.turn_street) state.nav.turn_street = snap.nav.turn_street;
+    if (snap.nav.exit) state.nav.roundabout_exit = snap.nav.exit;
+    if (snap.nav.turn_round_in_m !== undefined) state.nav.turn_round_in_m = r1(Math.max(0, snap.nav.turn_round_in_m));
+  }
+  const laneLateral = snap.lane ? snap.lane.lateral : snap.routeProj ? snap.routeProj.lateral : snap.road.lateral;
+  state.road = {
+    name: snap.road.name || "unnamed",
+    on_road: snap.road.on_road,
+    lane_offset_m: r1(laneLateral),
+    lane_position: laneLabel(laneLateral),
+    heading_error_deg: r1(((snap.routeProj ? snap.routeProj.headingErr : snap.road.heading_error) * 180) / Math.PI),
+  };
+  if (!snap.road.on_road) state.road.distance_to_road_m = r1(snap.road.distance_to_road);
+  if (snap.speed_zone) {
+    const z = snap.speed_zone;
+    state.speed_zone = {
+      kind: z.kind,
+      ...(z.name ? { name: z.name } : {}),
+      limit: r1(z.limit_mps),
+      in_effect: ZONE_HOURS[z.kind],
+      ...(z.in_zone ? { in_zone: true } : { starts_in_m: r1(Math.max(0, z.starts_in_m)) }),
+      ...(z.ends_in_m !== null ? { ends_in_m: r1(z.ends_in_m) } : {}),
+    };
+  }
+  for (const add of STATE.beforeRoadConstraints) add(snap, state);
+  for (const add of STATE.restrictions) add(snap, state);
+  for (const add of STATE.afterCalming) add(snap, state);
+  if (snap.lane && snap.lane.lanes > 1) {
+    const l = snap.lane;
+    state.lanes = {
+      count: l.lanes,
+      car_lane: laneName(l.index, l.lanes),
+      route_lane: laneName(l.route_index, l.lanes),
+    };
+    if (l.shift) state.lanes.changing_to = laneName(l.index, l.lanes);
+    if (l.delta) state.lanes.return_within_m = r1(Math.max(0, l.until_s - snap.routeProj.s - snap.ego.front_m));
+    for (const side of Object.values(l.sides)) {
+      state.lanes[side.dir] = {
+        gap_ok: side.gap_ok,
+        ...(side.alongside ? { alongside: true } : {}),
+        ...(side.leader ? { ahead_gap_m: r1(side.leader.gap_m), ahead_speed: r1(side.leader.speed) } : {}),
+        ...(side.rear ? { behind_gap_m: r1(side.rear.gap_m), behind_speed: r1(side.rear.speed) } : {}),
+      };
+    }
+  }
+  if (weather.name !== "dry") state.road.conditions = weather.description;
+  if (snap.intersection) {
+    const i = snap.intersection;
+    state.intersection = {
+      control: i.control,
+      ...(i.signal ? { signal: i.signal } : {}),
+      bumper_to_line_m: r1(i.bumper_to_line_m),
+      distance: pastStopLine(i) ? "past" : distLabel(i.bumper_to_line_m),
+      entered: i.entered,
+      ...(i.control === "stop"
+        ? { ...(pastStopLine(i) ? {} : { stop_completed: i.stop_completed }), all_way: i.all_way }
+        : {}),
+      ...Object.assign({}, ...INTERSECTION_MODEL_FIELDS.map((fields) => fields(i))),
+      ...(i.control === "yield"
+        ? { roundabout: true, ring_traffic: i.cross_traffic_moving }
+        : { cross_traffic_moving: i.cross_traffic_moving }),
+    };
+    for (const add of AFTER_CROSS_TRAFFIC) Object.assign(state.intersection, add(i));
+    if (i.control === "uncontrolled") state.intersection.right_of_way = RIGHT_OF_WAY[i.rule];
+    if (
+      (i.control === "signal" || i.control === "stop" || i.control === "uncontrolled") &&
+      (i.turn === "left" || i.turn === "uturn" || i.right_on_red)
+    )
+      state.intersection.turn = i.turn;
+    if (i.give_way) {
+      const g = i.give_way;
+      state.intersection.give_way = {
+        clear: g.go,
+        ...(g.wait_for ? { wait_for: g.wait_for.id || g.wait_for.kind } : {}),
+        ...(g.view_clear === false
+          ? {
+              view: g.waiting_to_see
+                ? `hidden by \`${g.hidden_by}\`, waiting for it to move`
+                : g.peeked
+                  ? "hidden, looked from as far forward as it can go"
+                  : g.hidden_by
+                    ? `hidden by \`${g.hidden_by}\``
+                    : "hidden by buildings",
+              sees_m: r1(g.sight_m),
+            }
+          : {}),
+        ...(g.bumper_to_hold_m !== null ? { stop_in_m: r1(Math.max(0, g.bumper_to_hold_m)) } : {}),
+      };
+    }
+    if (i.priority) {
+      const p = i.priority;
+      state.intersection.priority = p.arrived
+        ? {
+            stopped_at_line: true,
+            your_turn: p.go,
+            ...(p.wait_for ? { wait_for: p.wait_for } : {}),
+            ...(p.waiting.length ? { goes_first: p.waiting } : {}),
+          }
+        : { stopped_at_line: false, ...(p.waiting.length ? { waiting_at_junction: p.waiting } : {}) };
+    }
+    if (i.advance)
+      state.intersection.advance = { light: i.advance.light, ...(i.advance.protected ? { protected_left: true } : {}) };
+    for (const add of STATE.signal) add(snap, state);
+    if (i.right_on_red) {
+      const r = i.right_on_red,
+        w = r.wait_for;
+      state.intersection.right_on_red = {
+        allowed: true,
+        stop_completed: r.stop_completed,
+        clear: r.clear,
+        ...(w ? { wait_for: w.id || w.kind } : {}),
+      };
+    }
+    if (i.oncoming) {
+      const o = i.oncoming,
+        hidden = o.view
+          ? { ...(o.view.hidden_by ? { lane_hidden_by: o.view.hidden_by } : {}), sees_lane_m: r1(o.view.sight_m) }
+          : {};
+      state.intersection.oncoming =
+        o.id === null
+          ? { ...hidden, needed_s: r1(o.need_s), wait_in_m: r1(Math.max(0, o.bumper_to_yield_m)), yield: true }
+          : {
+              id: o.id,
+              arrives_in_s: r1(o.eta_s),
+              needed_s: r1(o.need_s),
+              wait_in_m: r1(Math.max(0, o.bumper_to_yield_m)),
+              yield: true,
+              ...hidden,
+            };
+    }
+  }
+  if (snap.following) {
+    const f = snap.following;
+    state.following = {
+      id: f.id,
+      ...(f.kind !== "car" ? { kind: f.kind } : {}),
+      gap_m: r1(f.gap_m),
+      gap: gapLabel(f.gap_m, f.closing_mps),
+      speed: r1(f.speed),
+      closing_mps: r1(f.closing_mps),
+    };
+  }
+  for (const add of STATE.afterFollowing) add(snap, state);
+  if (snap.pedestrian) {
+    const p = snap.pedestrian;
+    state.pedestrian = {
+      crossing_m: r1(Math.max(0, p.bumper_to_crosswalk_m)),
+      distance: distLabel(p.bumper_to_crosswalk_m - 2),
+      in_path: p.to_path_m < 1.8,
+      yield: true,
+      ...(p.mid_block ? { mid_block: true } : {}),
+    };
+  }
+  if (snap.right_hook) {
+    const h = snap.right_hook;
+    state.cyclist_on_right = {
+      id: h.id,
+      arrives_in_s: r1(h.eta_s),
+      needed_s: r1(h.need_s),
+      wait_in_m: r1(Math.max(0, h.bumper_to_yield_m)),
+      yield: true,
+    };
+  }
+  for (const add of STATE.beforeRunner) add(snap, state);
+  for (const add of STATE.driveways) add(snap, state);
+  for (const add of STATE.streetHazards) add(snap, state);
+  for (const add of STATE.junctions) add(snap, state);
+  for (const add of STATE.rearTraffic) add(snap, state);
+
+  for (const add of STATE.afterRearTraffic) add(snap, state);
+  for (const add of STATE.buses) add(snap, state);
+  if (snap.crosswalk_stop) {
+    const c = snap.crosswalk_stop;
+    state.stopped_at_crosswalk = {
+      id: c.id,
+      ...(c.kind !== "car" ? { kind: c.kind } : {}),
+      crosswalk_m: r1(Math.max(0, c.bumper_to_crosswalk_m)),
+      wait_in_m: r1(Math.max(0, c.bumper_to_stop_m)),
+      do_not_pass: true,
+    };
+  }
+  for (const add of STATE.afterCrosswalk) add(snap, state);
+  if (snap.junction_box) {
+    const b = snap.junction_box;
+    state.junction_box = {
+      id: b.id,
+      ...(b.signal ? { signal: b.signal } : {}),
+      no_room_past: true,
+      blocked_by: b.blocker.id,
+      room_past_m: r1(Math.max(0, b.room_m)),
+      needs_m: r1(b.need_m),
+      stop: true,
+      wait_in_m: r1(Math.max(0, b.bumper_to_stop_m)),
+    };
+  }
+  for (const add of STATE.beforeMerge) add(snap, state);
+  for (const add of STATE.beforeParking) add(snap, state);
+  for (const add of STATE.parking) add(snap, state);
+  for (const add of STATE.afterParking) add(snap, state);
+  for (const add of STATE.beforePlow) add(snap, state);
+  for (const add of STATE.nearbySpecial) add(snap, state);
+  for (const add of STATE.afterPlow) add(snap, state);
+  for (const add of STATE.blindSpots) add(snap, state);
+  for (const add of STATE.beforeTurnaround) add(snap, state);
+  if (snap.turnaround)
+    state.turnaround = {
+      under_way: snap.turnaround.phase !== "start",
+      ...(snap.turnaround.phase !== "start" ? { leg: snap.turnaround.phase, legs_done: snap.turnaround.legs } : {}),
+    };
+  // (parking at the destination, say: sim/features/destination-parking.js)
+  for (const add of STATE.destination) add(snap, state);
+  if (snap.rear_follower && snap.rear_follower.gap_m < 12)
+    state.rear_follower = { id: snap.rear_follower.id, gap_m: r1(snap.rear_follower.gap_m) };
+  if (snap.traffic?.length) {
+    state.traffic = snap.traffic.map((t) => ({
+      id: t.id,
+      ...(t.kind !== "car" ? { kind: t.kind } : {}),
+      right: r1(t.right),
+      ahead: r1(t.ahead),
+      speed: r1(t.speed),
+      heading: t.heading,
+      moving: t.moving,
+    }));
+  }
+  if (snap.current_path_hazard) state.current_path_hazard = snap.current_path_hazard;
+  if (snap.stuck) state.stuck = { for_s: Math.round(snap.stuck.for_s) };
+  if (meta.routeOptions) state.route_options = meta.routeOptions.map((r) => ({ id: r.id, summary: r.summary }));
+  const target = snap.target ? snap.target.v : limit;
+  state.candidates = candidates
+    .filter((c) => c.eligible)
+    .map((c) => ({
+      id: c.id,
+      steer: c.steer,
+      speed: c.speed,
+      end_speed: r1(c.sim.end_speed),
+      vs_target: speedVsTarget(c.sim.end_speed, c.laneTarget ?? target),
+      max_accel: r1(c.sim.max_accel || 0),
+      max_decel: r1(c.sim.max_decel || 0),
+      max_lateral_accel: r1(c.sim.max_lateral_accel || 0),
+      ...(Number.isFinite(c.sim.min_clearance_m) ? { min_clearance_m: r1(c.sim.min_clearance_m) } : {}),
+      progress_m: r1(c.sim.progress_m),
+      lane: laneLabel(c.sim.lane_err_end),
+      outcome: outcomeLabel(c, snap),
+    }));
+  if (meta.rejected && Object.keys(meta.rejected).length) state.rejected = meta.rejected;
+  return state;
+}
+
+function outcomeLabel(c, snap) {
+  // (the open track: a manoeuvre the road-rule checks flagged, brain/tracks.js)
+  if (c.flagged) return `flagged: ${flagText(c.reject)}`;
+  if (c.id === "stop_at_line" && snap.intersection)
+    return `clear, stops ${Math.max(0, r1(snap.intersection.bumper_to_line_m - c.sim.progress_m))} m before the line`;
+  if (c.id === "stop_at_destination") return "clear, reaches the destination";
+  if (c.law.kind === "turnaround") return "clear, turns the car round";
+  if (c.id === "stop_to_turn_round") return "clear, stops where the car turns round";
+  if (c.id === "stop_for_oncoming" && snap.intersection?.oncoming)
+    return `clear, waits ${Math.max(0, r1(snap.intersection.oncoming.bumper_to_yield_m - c.sim.progress_m))} m short of oncoming traffic's path`;
+  if (c.id === "stop_for_cyclist" && snap.right_hook)
+    return `clear, waits ${Math.max(0, r1(snap.right_hook.bumper_to_yield_m - c.sim.progress_m))} m short of the cyclist's path`;
+  if (c.id === "stop_at_crosswalk" && snap.crosswalk_stop)
+    return `clear, stops ${Math.max(0, r1(snap.crosswalk_stop.bumper_to_stop_m - c.sim.progress_m))} m short of the crosswalk, beside the stopped ${snap.crosswalk_stop.kind}`;
+  if (c.id === "wait_short_of_junction" && snap.junction_box)
+    return `clear, waits ${Math.max(0, r1(snap.junction_box.bumper_to_stop_m - c.sim.progress_m))} m short of the junction, at the line`;
+  if (c.id === "stop_for_pedestrian" && snap.pedestrian)
+    return `clear, stops ${Math.max(0, r1(snap.pedestrian.bumper_to_crosswalk_m - c.sim.progress_m))} m before the ${snap.pedestrian.mid_block ? "crossing pedestrian" : "crosswalk"}`;
+  const byFeature = firstOf(OUTCOME_BY_ID, c, snap);
+  if (byFeature) return byFeature;
+  if (!c.sim.stays_on_road) return c.sim.off_road_fraction > 0.5 ? "leaves the road" : "touches the road edge";
+  const through = firstOf(ACTIVE_OUTCOME, c, snap);
+  if (through) return through;
+  const laneChange = firstOf(LANE_CHANGE_OUTCOME, c, snap);
+  if (laneChange) return laneChange;
+  if (c.change)
+    return `clear, ${c.change.offer === "pass" || c.change.prepare ? "moves into" : "moves back into"} the ${c.change.dir} lane${c.sim.min_gap_m < 8 ? `, ${r1(c.sim.min_gap_m)} m behind a car` : ""}`;
+  if (!c.sim.stays_in_lane) return "clear, drifts out of lane";
+  // (its wheels would cross a pothole, say: it slows to drive over it, sim/features/index.js)
+  const slows = firstOf(SLOW_OUTCOME, c, snap);
+  if (slows) return slows;
+  // (and what comes after them: black ice it has seen, say, which it eases off to cross steadily)
+  const slowsLast = firstOf(SLOW_OUTCOME_LAST, c, snap);
+  if (slowsLast) return slowsLast;
+  if (c.sim.min_gap_m < 4) return `clear, but closes to ${r1(c.sim.min_gap_m)} m of a car`;
+  return "clear";
+}
+
+export function situationClauses(snap, { track = "guarded" } = {}) {
+  const leftHandTraffic = snap.route?.map?.drivingSide === "left";
+  const prioritySide = leftHandTraffic ? "left" : "right";
+  const crossingTurn = leftHandTraffic ? "right" : "left";
+  const out = [];
+  const i = snap.intersection;
+  const m = i ? Math.max(0, Math.round(i.bumper_to_line_m)) : 0;
+  const atLine = i && i.bumper_to_line_m < STOP_ZONE_M;
+  if (i && i.control === "signal") {
+    const directive = junctionPlan(i);
+    const special = directive ? null : firstOf(SIGNAL_CLAUSES, snap, m, atLine);
+    if (directive) out.push(directive.clause(m, atLine));
+    else if (special) out.push(special);
+    else if ((i.clear_entered || i.bumper_to_line_m < -CLEARING_M) && i.signal !== "green")
+      out.push(
+        `The car is already inside the intersection and the signal has turned ${i.signal}: clear the intersection${i.oncoming ? " once oncoming traffic has passed" : ""}.`,
+      );
+    else if (i.signal === "unknown")
+      out.push(
+        `The signal phase ${m} m ahead is not visible: approach cautiously and stop at the line unless a permitted phase becomes visible.`,
+      );
+    else if (i.signal === "red") {
+      const turn = extraRedTurn(i);
+      const move = turn?.move || i.right_on_red;
+      if (move) out.push(turnOnRedClause(move, m, atLine, turn?.direction));
+      else
+        out.push(
+          atLine
+            ? "The car is at the line and the signal is red: hold still until it turns green."
+            : `The signal ${m} m ahead is red: keep rolling toward the line and stop just before it${i.entered ? ", unless the car has already entered the intersection" : ""}.`,
+        );
+    } else if (i.signal === "yellow")
+      out.push(
+        firstOf(YELLOW_SIGNAL_CLAUSES, snap, m) ??
+          `The signal ${m} m ahead is yellow: stop before the line if that is comfortable, otherwise clear the intersection.`,
+      );
+    else
+      out.push(
+        firstOf(GREEN_SIGNAL_CLAUSES, snap, m) ??
+          `The signal ${m} m ahead is green; proceed unless the path is blocked.`,
+      );
+    if (i.advance) out.push(advanceClause(i));
+    pushClauses(out, CLAUSE.signal, snap);
+    if (i.oncoming) out.push(oncomingClause(i));
+  } else if (i && i.control === "stop") {
+    const p = i.priority;
+    for (const clause of CLAUSE.stopStart) {
+      const line = clause(snap, m);
+      if (line) out.push(line);
+    }
+    if (pastStopLine(i)) out.push("The car is already past the stop line: clear the junction.");
+    else if (!i.stop_completed) {
+      if (!p)
+        out.push(
+          atLine
+            ? "The car is at the stop line and the stop is not completed yet: hold still until it is."
+            : `A stop sign is ${m} m ahead: keep rolling toward it, come to a full stop at the line, then go when cross traffic is clear.`,
+        );
+      else {
+        const first = p.waiting.length
+          ? ` ${p.waiting.map((id) => `\`${id}\``).join(", ")} stopped at ${p.waiting.length > 1 ? "their lines" : "its line"} before the car and ${p.waiting.length > 1 ? "go" : "goes"} first.`
+          : "";
+        out.push(
+          atLine
+            ? `The car is at the line of an all-way stop and the stop is not completed yet: hold still until it is. Vehicles go in the order they stopped at their lines.${first}`
+          : `An all-way stop is ${m} m ahead: keep rolling toward it and come to a full stop at the line. Vehicles go in the order they stopped at their lines, and one that stops at the same time on the car's ${prioritySide} goes first.${first}`,
+        );
+      }
+    } else if (waitsItsTurn(i))
+      out.push(
+        `The car has stopped at an all-way stop and it is not its turn: \`${p.wait_for}\` goes first, because it stopped first or stopped at the same time on the car's ${prioritySide} (or ahead, when the car turns ${crossingTurn}). Hold still until it has gone.`,
+      );
+    else if (i.cross_traffic_moving)
+      out.push("The stop is completed but cross traffic is moving through the junction: hold until it is clear.");
+    else if (p) out.push("The car has stopped at an all-way stop and it is its turn: go when the junction is clear.");
+    else out.push(giveWayClause(i, "The stop is completed", "the through road"));
+    if (i.oncoming) out.push(oncomingClause(i));
+  } else if (i && i.control === "uncontrolled") {
+    if (i.rule === "major")
+      out.push(`The junction ${m} m ahead has no sign or signal, and the car's road has the right of way there.`);
+    else {
+      const who = i.rule === "equal" ? `traffic coming from the ${prioritySide}` : "traffic on the larger road";
+      out.push(
+        giveWayClause(
+          i,
+          `The junction ${m} m ahead has no sign or signal, so the car gives way to ${who} and to anything already in the junction`,
+          who,
+        ),
+      );
+    }
+    if (i.oncoming) out.push(oncomingClause(i));
+  } else if (i && i.control === "yield") {
+    const exit = snap.nav?.exit ? ` and take exit ${snap.nav.exit}` : "";
+    if (i.entered) out.push(`The car is in a roundabout: keep circulating counter-clockwise${exit}.`);
+    else if (i.cross_traffic_moving)
+      out.push(
+        atLine
+          ? "The car is at a roundabout's yield line and a car in the roundabout has the right of way: hold still until it has passed."
+          : `A roundabout is ${m} m ahead and a car in it has the right of way: slow down and stop at the yield line if it has not passed.`,
+      );
+    else
+      out.push(
+        `A roundabout is ${m} m ahead and no approaching ring traffic is visible: check sight lines and enter cautiously, go counter-clockwise${exit}.`,
+      );
+  }
+  if (snap.pedestrian && !PEDESTRIAN_HANDLERS.some((handles) => handles(snap))) {
+    const p = snap.pedestrian,
+      m = Math.max(0, Math.round(p.bumper_to_crosswalk_m));
+    const where = p.mid_block ? "mid-block, outside a crosswalk" : "in the crosswalk";
+    out.push(
+      p.bumper_to_crosswalk_m < STOP_ZONE_M
+        ? `A pedestrian is crossing ${where} right in front of the car: hold still until they have cleared the car's path.`
+        : `A pedestrian is crossing ${where} ${m} m ahead: slow down and stop short of them until they have cleared the car's path.`,
+    );
+  }
+  for (const clause of CLAUSE.restrictions) {
+    const x = clause(snap);
+    if (x) out.push(x);
+  }
+  if (snap.speed_zone) {
+    const z = snap.speed_zone,
+      kmh = Math.round(z.limit_mps * 3.6),
+      where = z.name ? ` by ${z.name}` : "";
+    out.push(
+      z.in_zone
+        ? `The car is in a ${ZONE_NAMES[z.kind]}${where}, in effect now (${ZONE_HOURS[z.kind]}): the limit is ${kmh} km/h${z.ends_in_m !== null ? ` for the next ${Math.round(z.ends_in_m)} m` : ""}, and children may step out from between parked cars. Keep to it; \`car.target_speed\` already does.`
+        : `A ${ZONE_NAMES[z.kind]}${where}, in effect now (${ZONE_HOURS[z.kind]}), starts ${Math.round(Math.max(0, z.starts_in_m))} m ahead: slow to ${kmh} km/h by its sign; \`car.target_speed\` already does.`,
+    );
+  }
+  pushClauses(out, CLAUSE.beforeCalming, snap);
+  pushClauses(out, CLAUSE.afterCalming, snap);
+  if (snap.right_hook) out.push(rightHookClause(snap.right_hook));
+  pushClauses(out, CLAUSE.beforeRunner, snap);
+  for (const clause of CLAUSE.driveways) {
+    const x = clause(snap);
+    if (x) out.push(x);
+  }
+  for (const clause of CLAUSE.streetHazards) {
+    const x = clause(snap);
+    if (x) out.push(x);
+  }
+  for (const clause of CLAUSE.ice) {
+    const x = clause(snap);
+    if (x) out.push(x);
+  }
+  pushClauses(out, CLAUSE.rearTraffic, snap);
+  pushClauses(out, CLAUSE.afterRearTraffic, snap);
+  pushClauses(out, CLAUSE.buses, snap);
+  if (snap.crosswalk_stop) {
+    const c = snap.crosswalk_stop,
+      w = Math.max(0, Math.round(c.bumper_to_stop_m));
+    out.push(
+      `A ${c.kind} (\`${c.id}\`) in the next lane is ${c.stopped ? "stopped" : "stopping"} at a marked crosswalk ${Math.round(Math.max(0, c.bumper_to_crosswalk_m))} m ahead, maybe for someone crossing whom it hides. A vehicle stopped at a crosswalk must not be passed: ${w < 2 ? "hold still short of the crosswalk and look; once the car has stood still there for 2 s it may go on if nobody is crossing in its path." : `slow down and stop ${w} m ahead, short of the crosswalk (\`stop_at_crosswalk\`), and look before going on.`}`,
+    );
+  }
+  pushClauses(out, CLAUSE.afterCrosswalk, snap);
+  if (snap.junction_box) {
+    const b = snap.junction_box,
+      w = Math.max(0, Math.round(b.bumper_to_stop_m));
+    out.push(
+      `Traffic past the signal ahead (\`${b.id}\`${b.signal ? `, ${b.signal} for the car` : ""}) is stopped, \`${b.blocker.id}\` ${Math.round(Math.max(0, b.room_m))} m past the junction, and leaves no room for the car beyond it (it needs ${Math.round(b.need_m)} m). Even on a green, never enter a junction the car cannot clear: it would block the cross street when the light changes. Wait at the line until there is room: ${w < 2 ? "hold still where the car is." : `stop ${w} m ahead (\`wait_short_of_junction\`).`}`,
+    );
+  }
+  pushClauses(out, CLAUSE.afterJunctionBox, snap);
+  pushClauses(out, CLAUSE.beforeParking, snap);
+  pushClauses(out, CLAUSE.afterClosure, snap);
+  pushClauses(out, CLAUSE.parking, snap);
+  pushClauses(out, CLAUSE.afterParking, snap);
+  pushClauses(out, CLAUSE.afterPassing, snap);
+  pushClauses(out, CLAUSE.blindSpots, snap);
+  pushClauses(out, CLAUSE.beforeFollowing, snap);
+  if (snap.following) {
+    const label = gapLabel(snap.following.gap_m, snap.following.closing_mps);
+    pushClauses(out, CLAUSE.following, snap);
+    if (
+      snap.following.kind === "cyclist" &&
+      snap.following.gap_m < 30 &&
+      !SUPPRESS_FOLLOWING_CLAUSE.some((suppress) => suppress(snap))
+    )
+      out.push(
+        track === "open"
+          ? "A cyclist is riding ahead in the lane: stay behind it at a safe gap; passing needs at least 1 m of space, and the candidates that would pass too close are flagged."
+          : "A cyclist is riding ahead in the lane: stay behind it at a safe gap; passing needs at least 1 m of space, and the candidates that would pass too close have already been removed.",
+      );
+    else if (label === "dangerous" || label === "short")
+      out.push(`The ${snap.following.kind === "parked car" ? "parked car" : "car"} ahead is close; keep a safe gap.`);
+  }
+  pushClauses(out, CLAUSE.destination, snap);
+  if (!snap.turnaround && snap.nav?.turn_round_in_m !== undefined && snap.nav.turn_in_m < 40)
+    out.push(
+      `The route makes a U-turn ${Math.round(snap.nav.turn_in_m)} m ahead, at a dead end: slow down and stop ${Math.max(0, Math.round(snap.nav.turn_round_in_m))} m ahead, where the car will turn round (\`stop_to_turn_round\`), then turn round with a three-point turn.`,
+    );
+  else if (snap.turnaround)
+    out.push(
+      snap.turnaround.phase === "start"
+        ? "The route makes a U-turn here, where the street is too narrow to come round in one sweep: turn round with a three-point turn (`turn_around`), forward and back on full lock at walking pace."
+        : "The car is turning round with a three-point turn: carry on with `turn_around` while it is offered, and hold still only to let something go by.",
+    );
+  else if (snap.nav && snap.nav.next_turn !== "none" && snap.nav.next_turn !== "roundabout" && snap.nav.turn_in_m < 40)
+    out.push(
+      `A ${snap.nav.next_turn === "uturn" ? "U-turn" : `${snap.nav.next_turn} turn`} is coming in ${Math.round(snap.nav.turn_in_m)} m; \`car.target_speed\` already accounts for it.`,
+    );
+  if (weather.name !== "dry")
+    out.push(
+      `Conditions: ${weather.description}. Grip is reduced, so \`car.target_speed\` sits below the limit and braking needs more room.`,
+    );
+  if (snap.visibility)
+    out.push(
+      `Objects beyond ${snap.visibility.range_m} m or behind buildings are unseen; an empty traffic list does not prove the road is clear.`,
+    );
+  const pass = passing(snap);
+  if (pass)
+    out.push(
+      `The ${snap.following.kind} ahead is slower than this lane allows and the ${pass.dir} lane has room: a \`change_${pass.dir}_*\` candidate passes it, and staying behind is also acceptable. Change lanes only to get past it.`,
+    );
+  if (snap.lane?.delta && !snap.lane.shift) {
+    const back = snap.lane.delta < 0 ? "right" : "left";
+    const within = Math.max(0, Math.round(snap.lane.until_s - snap.routeProj.s - snap.ego.front_m));
+    const car = laneName(snap.lane.index, snap.lane.lanes),
+      route = laneName(snap.lane.route_index, snap.lane.lanes);
+    const turn =
+      snap.nav && (snap.nav.next_turn === "left" || snap.nav.next_turn === "right")
+        ? ` for the ${snap.nav.next_turn} turn${snap.nav.turn_street ? ` onto ${snap.nav.turn_street}` : ""}`
+        : " for a turn";
+    if (snap.lane.route_ahead)
+      out.push(
+        `The car is in the ${car} lane, and its route moves to the ${route} lane ahead${turn}. Choose a \`change_${back}_*\` candidate to move into it when one is offered; the car must be in that lane within ${within} m.`,
+      );
+    // (moved over for a vehicle stopped at the roadside: not until past it)
+    else
+      out.push(
+        `The car is in the ${car} lane, but its route continues in the ${route} lane. Choose a \`change_${back}_*\` candidate to return ${firstOf(RETURN_CLAUSES, snap) ?? ""}when one is offered; the car must be back within ${within} m.`,
+      );
+  }
+  if (snap.roadside?.length)
+    out.push(
+      "Parked cars may conceal people or open doors. A visible open door, parking maneuver or pull-out requires extra clearance or slowing; assess the listed candidate outcomes.",
+    );
+  if (!snap.road.on_road) out.push("The car is off the road; the candidates steer back toward the lane.");
+  if (snap.stuck)
+    out.push(
+      `The car has been stopped with nothing blocking it for ${Math.round(snap.stuck.for_s)} s; if the way is clear, drive.`,
+    );
+  if (snap.nav && snap.nav.remaining_m < 15) out.push("The destination is within reach; stop at it.");
+  return out;
+}
+
+// Giving way at a two-way stop once the stop is made, or at a junction without a sign or signal.
+function giveWayClause(i, lead, who) {
+  const g = i.give_way;
+  if (!g || g.go)
+    return `${lead}${g?.peeked ? "; the car has crept forward as far as it can to look, and nothing it can see is coming" : g && g.view_clear === false ? "" : ", and nothing it can see would reach the junction before the car can cross it"}: go when the junction is clear.`;
+  const at = g.bumper_to_hold_m < 2;
+  if (g.wait_for) {
+    const what =
+      g.wait_for.kind === "junction"
+        ? `\`${g.wait_for.id}\` is crossing the junction`
+        : `\`${g.wait_for.id}\` has the right of way, or is too close to stop, and would reach the junction before the car could cross it`;
+    return `${lead}, but ${what}: ${at ? "hold still until it has passed" : `slow down and stop ${Math.round(g.bumper_to_hold_m)} m ahead until it has passed${g.hold_s_route > i.s_line_route ? " (`wait_to_give_way`)" : ""}`}.`;
+  }
+  if (g.waiting_to_see)
+    return `${lead}, and the car has crept forward as far as it can to look, but \`${g.hidden_by}\` hides ${who} beyond ${Math.round(g.sight_m)} m: hold still until it moves and the car can see.`;
+  return `${lead}, but ${g.hidden_by ? `\`${g.hidden_by}\` hides` : "buildings hide"} ${who} beyond ${Math.round(g.sight_m)} m: slow down so the car can stop, and creep forward to look (\`creep_to_look\`), stopping ${Math.round(Math.max(0, g.bumper_to_hold_m))} m ahead if it still cannot see.`;
+}
+
+// Turning left (or around) with oncoming traffic coming, at a signal or a stop sign.
+function oncomingClause(i) {
+  const o = i.oncoming,
+    w = Math.max(0, Math.round(o.bumper_to_yield_m));
+  // (fog, rain, snow, darkness or a building limit how far the car sees along it, brain/sensors.js
+  // oncomingSight: it holds only short of the stop zone before the wait point)
+  if (o.id === null && !o.view.hidden_by)
+    return `The car turns ${i.turn === "uturn" ? "around" : "left"} here and oncoming traffic has the right of way, but the car can see only ${Math.round(o.view.sight_m)} m along the oncoming lane, not far enough to know nothing is coming that it could not turn in front of. Slow down to come up to the point ${w} m ahead, short of oncoming traffic's path, at walking pace (\`stop_for_oncoming\`), and turn from there only once nothing it can see is coming.`;
+  // (hidden traffic: a vehicle hides an oncoming lane, sim/hidden-traffic.js)
+  if (o.id === null)
+    return `The car turns ${i.turn === "uturn" ? "around" : "left"} here and oncoming traffic has the right of way, but \`${o.view.hidden_by}\` hides the oncoming lane beyond ${Math.round(o.view.sight_m)} m, so the car cannot see whether anything is coming through in it. ${w < 2 ? "Hold still until it can see that the lane is clear." : `Slow down and wait ${w} m ahead, short of oncoming traffic's path, until it can see that the lane is clear (\`stop_for_oncoming\`).`}`;
+  return `The car turns ${i.turn === "uturn" ? "around" : "left"} here and oncoming traffic has the right of way: \`${o.id}\` reaches the junction in ${r1(o.eta_s)} s, too soon for the car to turn in front of it (it needs ${r1(o.need_s)} s). ${w < 2 ? "Hold still until it has passed." : `Slow down and wait ${w} m ahead, short of its path, until it has passed (\`stop_for_oncoming\`).`}`;
+}
+
+// Turning right with a cyclist coming up on the car's right.
+function rightHookClause(h) {
+  const w = Math.max(0, Math.round(h.bumper_to_yield_m));
+  return `The car turns right ahead and cyclist \`${h.id}\` is coming up on its right, going its way: it reaches the corner in ${r1(h.eta_s)} s, too soon for the car to turn across its path (it needs ${r1(h.need_s)} s). A cyclist on the right going straight on has the right of way. ${w < 2 ? "Hold still until it has passed." : `Slow down and wait ${w} m ahead, short of its path, until it has passed (\`stop_for_cyclist\`).`}`;
+}
+
+// A car running the red across the car's way while its light is green (sim/red-light-runner.js).
+// An advance green at the signal ahead: a flashing green ball or a green left arrow on the car's
+// approach, or one on the approach opposite holding the car on red (sensors.js).
+function advanceClause(i) {
+  const a = i.advance,
+    left = i.turn === "left" || i.turn === "uturn",
+    way = i.turn === "right" ? "turns right" : "goes straight on";
+  if (a.light === "held")
+    return "The approach opposite has an advance green: its left turns cross in front of the car, and oncoming traffic there is protected. The car's light stays red until the advance is over.";
+  if (a.light === "flashing_green")
+    return a.protected
+      ? "The light is a flashing green, an advance green: oncoming traffic is held on red, so the car's left turn is protected and need not wait for it."
+      : "The light is a flashing green, an advance green: the car may go; oncoming traffic is held on red.";
+  if (a.light === "left_arrow")
+    return a.protected
+      ? "A green left arrow shows: the car's left turn is protected, and oncoming traffic is held on red."
+      : `A green left arrow shows, for left turns only. The car ${way}, so its light is red: do not go with the cars turning left beside it, and wait for its own green.`;
+  return left
+    ? signalDecision(i)
+      ? "The left arrow has turned yellow: the protected turn is ending. Follow the amber stop decision above; once the arrow goes out, yield to oncoming traffic."
+      : "The left arrow has turned yellow: the protected turn is ending. Stop before the line if that is comfortable; once the arrow goes out, oncoming traffic has the green and the car must yield to it."
+    : `The left arrow beside the car is turning yellow, but it is for left turns only. The car ${way}, and its light is still red.`;
+}
+
+// A red light where the car turns right and a right turn on red is allowed after a full stop.
+function turnOnRedClause(r, m, atLine, turn = "right") {
+  const w = r.wait_for;
+  const side = turn === "left" ? "right" : "left",
+    lane = turn === "left" ? "leftmost lane" : "curb lane";
+  if (r.go)
+    return r.entered
+      ? `The car is turning ${turn} on the red light: complete the turn.`
+      : `The car has stopped fully at the red light and turns ${turn} here, where a ${turn} turn on red is allowed. Nothing it must yield to is in the way: it may turn now, or keep waiting for the green.`;
+  if (!r.stop_completed)
+    return atLine
+      ? `The car is at the line and the signal is red. It turns ${turn} here, and a ${turn} turn on red is allowed only after a full stop: hold still until the stop is completed.`
+      : `The signal ${m} m ahead is red and the car turns ${turn} there. A ${turn} turn on red is allowed only after a full stop: keep rolling toward the line and stop just before it.`;
+  const why = !w
+    ? ""
+    : w.kind === "pedestrian"
+      ? `: \`${w.id}\` is crossing or about to cross`
+      : w.kind === "view"
+        ? `: ${w.hidden_by ? `\`${w.hidden_by}\` hides the street to its ${side}, and ` : ""}the car cannot see far enough along ${w.hidden_by ? "it" : `the street to its ${side}`} to know it is clear`
+        : w.kind === "junction"
+          ? `: \`${w.id}\` is crossing the junction`
+          : w.kind === "lane"
+            ? `: it can turn on red only from the ${lane}`
+            : w.kind === "advance"
+              ? ": the approach opposite has an advance green, and its protected left turns come into the street the car turns into"
+              : `: \`${w.id}\` is coming from the ${side} and has the green`;
+  return `The car has stopped fully at the red light and turns ${turn} here. A ${turn} turn on red is allowed, but it must yield first${why}. Hold still at the line until it is clear or the light turns green.`;
+}
+
+export function needsMotionQuestion(snap) {
+  return !!(
+    (snap.intersection && (snap.intersection.bumper_to_line_m < 30 || snap.intersection.oncoming)) ||
+    (snap.following && snap.following.gap_m < 12) ||
+    (snap.pedestrian && snap.pedestrian.bumper_to_crosswalk_m < 30) ||
+    snap.right_hook ||
+    featureMotion(snap) ||
+    snap.crosswalk_stop ||
+    snap.junction_box ||
+    snap.roadside?.some((o) => o.kind !== "parked car" && o.ahead < 25) ||
+    snap.traffic?.some((t) => t.ahead > 0 && t.ahead < 25 && Math.abs(t.right) < 4) ||
+    snap.stuck ||
+    (snap.nav && snap.nav.remaining_m < 30)
+  );
+}
+
+// Returns { questions, local } where `local` holds answers resolved without the model.
+export function buildQuestions(snap, eligible, meta = {}) {
+  if (!snap?.ego) throw new TypeError("buildQuestions needs a sensing snapshot (buildSnapshot)");
+  if (!Array.isArray(eligible)) throw new TypeError("buildQuestions needs the list of eligible manoeuvres");
+  const clauses = situationClauses(snap, meta).join(" ");
+  const pre = clauses ? `${PREAMBLE} ${clauses}` : PREAMBLE;
+  const questions = {};
+  const local = {};
+  for (const add of QUESTIONS) add(snap, questions);
+  if (needsMotionQuestion(snap)) {
+    // Waiting to turn left across oncoming traffic is a reason to hold still only while it applies,
+    // so the criteria for every other situation read exactly as before.
+    const waitLeft = snap.intersection?.oncoming
+      ? ", when the car is turning left and has reached the point where it waits for oncoming traffic (`intersection.oncoming.wait_in_m` under 2)"
+      : "";
+    // A red light the car may turn right on is a reason to hold still only while the turn is not clear.
+    const redOk =
+      junctionPlan(snap.intersection)?.motionCriterion ??
+      extraRedTurn(snap.intersection)?.motionCriterion ??
+      (snap.intersection?.right_on_red?.go
+        ? " (but not at a red signal where `intersection.right_on_red.stop_completed` and `clear` are both true: the car may turn right on red)"
+        : "");
+    // Likewise waiting its turn at an all-way stop.
+    const turnWait = waitsItsTurn(snap.intersection)
+      ? ", when the car has stopped at an all-way stop and it is not its turn (`intersection.priority.your_turn` is false)"
+      : "";
+    // And giving way at a junction, once the car has reached the point where it waits.
+    const giveWait = snap.intersection?.give_way?.wait_for
+      ? ", when the car gives way at a junction and has reached the point where it waits (`intersection.give_way.stop_in_m` under 2)"
+      : "";
+    // And letting a cyclist on the right go by before turning right.
+    const hookWait = snap.right_hook
+      ? ", when the car turns right and has reached the point where it waits for a cyclist on its right (`cyclist_on_right.wait_in_m` under 2)"
+      : "";
+    const beforeRunnerWait = HOLD_STILL.beforeRunner.map((h) => h(snap)).join("");
+    // And waiting for what a registered feature asks the car to wait for, geese crossing the road, say
+    // (sim/features/index.js).
+    const featureWait = HOLD_STILL.driveways.map((h) => h(snap)).join("");
+    const featureWaitLater = HOLD_STILL.late.map((h) => h(snap)).join("");
+    const afterLateWait = HOLD_STILL.afterLate.map((h) => h(snap)).join("");
+    // And waiting for the registered features before the crosswalk: letting a bus pull out from its stop, say.
+    const busesWait = HOLD_STILL.buses.map((h) => h(snap)).join("");
+    // And looking past a vehicle stopped at a crosswalk before passing it.
+    const cwWait = snap.crosswalk_stop
+      ? ", when a vehicle in the next lane is stopped at a crosswalk and the car has stopped short of it (`stopped_at_crosswalk.wait_in_m` under 2)"
+      : "";
+    // And waiting for the registered features after the crosswalk: for a school bus with its reds
+    // flashing, behind a streetcar's open doors, or short of a level crossing, say.
+    const afterCrosswalkWait = HOLD_STILL.afterCrosswalk.map((h) => h(snap)).join("");
+    // And waiting at a signal's line for room past the junction.
+    const boxWait = snap.junction_box
+      ? ", when traffic past the junction ahead leaves no room for the car and it has stopped at the line (`junction_box.wait_in_m` under 2), even on a green"
+      : "";
+    const beforeMergeWait = HOLD_STILL.beforeMerge.map((h) => h(snap)).join("");
+    const afterFlaggerWait = HOLD_STILL.afterFlagger.map((h) => h(snap)).join("");
+    const approachWait = HOLD_STILL.beforeParking.map((h) => h(snap)).join("");
+    const featureParkingWait = HOLD_STILL.parking.map((h) => h(snap)).join("");
+    // (and waiting to reverse into a space at the destination, say: sim/features/destination-parking.js)
+    const destinationWait = HOLD_STILL.destination.map((h) => h(snap)).join("");
+    // (what a registered feature adds to reaching the destination: parking, the space is the destination)
+    const arrival = ARRIVAL_CRITERIA.map((criterion) => criterion(snap)).join("");
+    questions.motion = {
+      type: "choice",
+      instructions: `${pre} Decide whether the car should keep moving or hold still right now.`,
+      criteria: {
+        drive: `Keep moving: cruising, slowing down, or rolling up to a stop line that is not reached yet all count as driving. Use this while safely approaching a line, obstacle, crossing pedestrian (including mid-block), or destination still ahead; slow or brake as needed.${snap.turnaround ? " Turning round (`turn_around`) is driving too, its legs back included." : ""}${DESTINATION_DRIVE_CRITERIA.map((criterion) => criterion(snap)).join("")}${DRIVE_CRITERIA.map((criterion) => criterion(snap)).join("")}`,
+        stop: `Hold completely still right now. Correct only when the car is already at the line (\`intersection.distance\` is "at") with a red or unseen signal${redOk}, a stop not yet completed, or a roundabout yield line with \`ring_traffic\` true, when a pedestrian is crossing right in front (\`pedestrian.distance\` is "at")${waitLeft}${turnWait}${giveWait}${hookWait}${beforeRunnerWait}${featureWait}${featureWaitLater}${afterLateWait}${busesWait}${cwWait}${afterCrosswalkWait}${boxWait}${beforeMergeWait}${afterFlaggerWait}${approachWait}${featureParkingWait}${destinationWait}, when the path directly ahead is blocked, or when the car has reached the destination${arrival}.`,
+      },
+    };
+  } else {
+    local.motion = { type: "choice", choice: "drive", probabilities: { drive: 1 }, confidence: 1, local: true };
+  }
+  if (eligible.length >= 2) {
+    const criteria = Object.fromEntries(
+      eligible.map((c) => [c.id, `${c.steer}, ${c.speed}, +${r1(c.sim.progress_m)} m, ${outcomeLabel(c, snap)}`]),
+    );
+    // (the open track: a manoeuvre that failed a road-rule check is still offered, saying which, brain/tracks.js)
+    const checks =
+      meta.track === "open"
+        ? `The 3-second predictions have passed a collision check against observed objects only; unseen objects and later changes remain possible. They are not held to the road rules: a maneuver described as "flagged" broke a road rule in its prediction, and says which. The drive is judged on what the car does.`
+        : "The 3-second predictions have passed collision and road-rule checks against observed objects only; unseen objects and later changes remain possible.";
+    questions.vector = {
+      type: "choice",
+      instructions: `${pre} Choose the maneuver for the next second using driving_style and the visible situation. ${checks} Weigh progress against braking, cornering, nearby clearance, roadside activity and limited sight lines. car.target_speed is a planning reference for limits, curves and stopping room, not a required choice. You may slow earlier or choose a safe lateral clearance when the situation or style warrants it. Keep moving when there is adequate visible room; hold still only for a present obstruction or a required stop at the car's current position.`,
+      criteria,
+    };
+  } else if (eligible.length === 1) {
+    local.vector = {
+      type: "choice",
+      choice: eligible[0].id,
+      probabilities: { [eligible[0].id]: 1 },
+      confidence: 1,
+      local: true,
+    };
+  }
+  if (meta.routeOptions && meta.routeOptions.length > 1) {
+    const criteria = Object.fromEntries(meta.routeOptions.map((r) => [r.id, r.summary]));
+    questions.route = {
+      type: "choice",
+      instructions: "The car has left its planned route. Choose which route to follow from the car's current position.",
+      criteria,
+    };
+  }
+  return { questions, local };
+}

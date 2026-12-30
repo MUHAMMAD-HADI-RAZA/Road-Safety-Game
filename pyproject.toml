@@ -1,0 +1,45 @@
+[project]
+name = "jev-fsd"
+version = "0.4.0"
+description = "OpenStreetDrive: an open-source 3D driving simulator and benchmark on OpenStreetMap streets"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+keywords = ["typesafe", "jev", "system-one", "ai", "driving", "simulator", "openstreetmap", "three.js"]
+dependencies = [
+    "typesafe-sdk>=0.6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/BrendanH18/OpenStreetDrive"
+Documentation = "https://github.com/BrendanH18/OpenStreetDrive/blob/main/docs/reference/README.md"
+Demo = "https://brendanh18.github.io/OpenStreetDrive/"
+
+# Jev FSD is an application, not a library. `uv run openstreetdrive` (or `uv run server.py`) installs the
+# dependency and this project, editable, into a project venv and starts the server. The build
+# backend exists only so uv installs the `openstreetdrive` command; the app runs from this checkout.
+[project.scripts]
+openstreetdrive = "server:cli"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["jev", "server.py"]
+
+[dependency-groups]
+dev = ["ruff>=0.14"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+# E741 (names like `l`): 7 existing findings; enable later.
+ignore = ["E741"]
+
+[tool.ruff.lint.per-file-ignores]
+# Puts the repository on sys.path before importing jev.
+"scripts/build_demo.py" = ["E402"]

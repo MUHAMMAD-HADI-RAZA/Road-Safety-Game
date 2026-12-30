@@ -1,0 +1,983 @@
+// Sample maneuvers, forward-sim 3 s with the real controller and car model, then reject unsafe
+// ones. Brains only pick among survivors. Other agents use constant-velocity predictions from
+// visible observations and can change behavior after a choice.
+
+import { assertCandidateBatch, assertPrediction } from "./candidate-validation.js";
+import { CAR, comfort } from "../sim/vehicle.js";
+import { behindInLane } from "../sim/following.js";
+import { applyLaw, detourAt, lateralAt, laneCenterAt, laneChangeLength } from "../sim/controller.js";
+import { surfaceDistance } from "../map/junctions.js";
+import { obbOverlap } from "../sim/collision.js";
+import { alongCrossing, crossingSweep, CROSSWALK_YIELD_M, CROSSWALK_YIELD_MPS, wrap } from "../sim/world.js";
+import {
+  CROSSWALK_STOP_M,
+  LANE_CLEAR_M,
+  ONCOMING_STOP_M,
+  HOOK_STOP_M,
+  CLEARING_M,
+  PEEK_MPS,
+  featureDetour,
+  featurePassingDetour,
+  waitsItsTurn,
+} from "./sensors.js";
+import { poseOf } from "../sim/static-obstacles.js";
+import { STOP_ZONE_M } from "../sim/signals.js";
+import { PEEK_AT_M } from "../sim/priority.js";
+import { planTurnaround } from "../sim/turnaround.js";
+import { wheelPoints } from "../sim/potholes.js";
+import {
+  firstHookResult,
+  junctionPlan,
+  PRIORITY_IDS,
+  featureObstacle,
+  hooks,
+  featureOptionalDetour,
+  laneControlDetour,
+  primaryDetour,
+  redTurnAllowed,
+  signalDecision,
+} from "../sim/features/index.js";
+
+// The registered features' candidates and forward-sim checks (sim/features/index.js), each where that
+// feature's own code used to be.
+const ACTIVE_MANEUVER = hooks("activeManeuver");
+const PASS_CLEARANCE = hooks("passClearance");
+
+const LANE_CHANGE = hooks("laneChangeCandidate");
+const LANE_CHANGE_STYLE = hooks("laneChangeStyle");
+const LINE_STOP = hooks("lineStop");
+const LINE_STOP_BEFORE_FOLLOWER = hooks("lineStop", "beforeFollower");
+const PREDICTION_IGNORE = hooks("predictionIgnore");
+const PREDICTION_STILL = hooks("predictionStill");
+const SETTLE = hooks("candidateSettle");
+const CANDIDATES = {
+  buses: hooks("candidates", "buses"),
+  afterCrosswalk: hooks("candidates", "afterCrosswalk"),
+  beforeMerge: hooks("candidates", "beforeMerge"),
+  afterFlagger: hooks("candidates", "afterFlagger"),
+  restrictions: hooks("candidates", "restrictions"),
+  beforeRunner: hooks("candidates", "beforeRunner"),
+  driveways: hooks("candidates", "driveways"),
+  streetHazards: hooks("candidates", "streetHazards"),
+  junctions: hooks("candidates", "junctions"),
+  rearTraffic: hooks("candidates", "rearTraffic"),
+  afterRightHook: hooks("candidates", "afterRightHook"),
+  beforeParking: hooks("candidates", "beforeParking"),
+  afterParking: hooks("candidates", "afterParking"),
+  parking: hooks("candidates", "parking"),
+  destination: hooks("candidates", "destination"),
+};
+// (a feature's own stop in place of the destination's, such as the space it parks in; and its manoeuvres
+// carried on until done, after the turnaround: sim/features/destination-parking.js)
+const REPLACES_DESTINATION_STOP = hooks("replacesDestinationStop");
+const MANOEUVRES = hooks("manoeuvreCandidates", "afterTurnaround");
+const ADJUST_FIRST = hooks("adjust", "first"),
+  ADJUST_STREET_HAZARDS = hooks("adjust", "streetHazards"),
+  ADJUST_LAST = hooks("adjust"),
+  ADJUST_FINISH = hooks("adjust", "finish");
+const CANDIDATE_LANE_REJECT = hooks("candidateLaneReject");
+const BRAKE_DETOUR = hooks("brakeDetour");
+const SIMS = {
+  beforeOffRoad: hooks("sim", "beforeOffRoad"),
+  afterCollision: hooks("sim", "afterCollision"),
+  beforeMerge: hooks("sim", "beforeMerge"),
+  buses: hooks("sim", "buses"),
+  afterCrosswalk: hooks("sim", "afterCrosswalk"),
+  first: hooks("sim", "first"),
+  beforeRunner: hooks("sim", "beforeRunner"),
+  driveways: hooks("sim", "driveways"),
+  streetHazards: hooks("sim", "streetHazards"),
+  beforeEmergency: hooks("sim", "beforeEmergency"),
+  afterParkers: hooks("sim", "afterParkers"),
+  parking: hooks("sim", "parking"),
+  merge: hooks("sim", "merge"),
+  afterMerge: hooks("sim", "afterMerge"),
+  destination: hooks("sim", "destination"),
+  end: hooks("sim"),
+};
+// The first rejection among checkers `list` for candidate `c`, or null.
+const rejectBy = (list, c, ...position) => {
+  for (const x of list) {
+    const r = x.reject(c, ...position);
+    if (r) return r;
+  }
+  return null;
+};
+
+export const HORIZON_S = 3.0;
+export const SIM_DT = 0.1;
+const LANE_TOL = 1.2;
+const CYCLIST_CLEARANCE_M = 1.0;
+const QUEUE_GAP_M = 2.5;
+const LANE_RETURN_MARGIN_M = 8;
+const MIN_CHANGE_M = 12;
+const HOLD_LINE_M = 0.75; // a hard brake this far off the lane's centre keeps to its line
+// Scenery standing in the car's lane ahead, as far as this, gets nudges of a full metre on offer.
+const SCENERY_LOOK_M = 40;
+
+function speedLabel(v, ego, limit) {
+  if (v <= 0.05) return "stop";
+  if (Math.abs(v - ego) < 0.3) return `keep ${v.toFixed(1)}`;
+  if (v >= limit - 0.05) return `limit ${v.toFixed(1)}`;
+  return v < ego ? `slow to ${v.toFixed(1)}` : `speed up to ${v.toFixed(1)}`;
+}
+
+export function speedVsTarget(v, target) {
+  if (Math.abs(v - target) < 0.4) return "at target";
+  return v < target ? (v <= 0.05 ? "stopped" : "below target") : "above target";
+}
+
+// Whether scenery stands in the car's lane within SCENERY_LOOK_M (a building's corner mapped over the
+// curb lane, say): the car, centred in the lane (`center` metres right of the route), would touch it.
+// A half-metre nudge may not clear it, and without a wider one the car could only stop short of it.
+function sceneryInLane(snap, world, center) {
+  const route = snap.route,
+    p = snap.routeProj,
+    obstacles = world.staticObstacles;
+  if (!route || !p || !obstacles) return false;
+  for (let d = 2; d <= SCENERY_LOOK_M && p.s + d < route.length; d += 2) {
+    const [x, y] = route.pointAt(p.s + d),
+      h = route.headingAt(p.s + d);
+    if (obstacles.touching({ x: x + Math.sin(h) * center, y: y - Math.cos(h) * center, psi: h }, world.ego.spec))
+      return true;
+  }
+  return false;
+}
+
+export function sampleCandidates(snap, world) {
+  if (!snap?.ego || !snap.road) throw new TypeError("sampleCandidates needs a sensing snapshot (buildSnapshot)");
+  if (!world?.ego?.spec) throw new TypeError("sampleCandidates needs the World the snapshot was taken in");
+  const { ego, limit } = snap;
+  const FRONT = world.ego.spec.length - world.ego.spec.rearOverhang;
+  const v = Math.max(0, ego.v);
+  const out = [];
+  const offRoad = !snap.road.on_road;
+  const lost = !snap.route || !snap.onRoute;
+
+  // The plan for staying in the current lane: an unfinished lane change carries on. Lateral nudges
+  // and stops keep the same lane.
+  const lane = snap.lane;
+  const s = snap.routeProj ? snap.routeProj.s : 0;
+  const keep = {
+    lane: lane ? lane.delta : 0,
+    center: lane ? lane.center : 0,
+    ...(lane ? { laneIdx: lane.index, chain: lane.chain } : {}),
+  };
+  const shifting = lane?.shift || null;
+  const laneUntil = lane?.delta ? lane.until_s : null;
+  // A continuing change keeps the lane it started from, so going back stays on offer.
+  const carry = shifting
+    ? {
+        shift: shifting,
+        ...(lane.from_delta !== null ? { fromLane: lane.from_delta, fromIdx: lane.route_index + lane.from_delta } : {}),
+      }
+    : {};
+  // (round an obstruction through the other lane, whatever else the car does)
+  const optionalDetour = featureOptionalDetour(snap);
+  const detourPlan =
+    primaryDetour(snap) ||
+    laneControlDetour(snap) ||
+    featurePassingDetour(snap) ||
+    (!optionalDetour && featureDetour(snap));
+  const detour = detourPlan ? { detour: detourPlan } : {};
+  const passing = optionalDetour && !detour.detour ? { detour: optionalDetour } : {};
+  const inLane = (law) => ({
+    ...law,
+    offset: keep.center + (law.offset || 0),
+    ...keep,
+    ...(law.offset ? {} : carry),
+    ...detour,
+  });
+  // Scenery in the lane ahead: nudges of a full metre are offered, and the car stops at a line, or
+  // brakes hard, where it is (to the nearest half metre either way), not back in the middle of the
+  // lane beside it.
+  // (the line it is on, less the move of a detour the law carries: `lane.lateral` includes that move,
+  // and the law adds it again)
+  const scenery = !shifting && !!lane && sceneryInLane(snap, world, keep.center);
+  const lineOff = (moved) => Math.round(Math.max(-1, Math.min(1, lane.lateral - detourAt(moved, s))) * 2) / 2;
+  const nudge = scenery ? lineOff(detour.detour) : 0;
+
+  if (!lost && !offRoad) {
+    // Moving back from a pull-over can swing the tail into a kerbside car. Keep the exact
+    // present line available at a crawl, until there is room to steer back; the same forward
+    // simulations and clearance margins judge it.
+    if (
+      !shifting &&
+      lane &&
+      v < 3 &&
+      Math.abs(lane.lateral) > 0.2 &&
+      Math.abs(lane.lateral) < ((snap.road.edge?.lane_width || 0) - world.ego.spec.width) / 2 &&
+      world.parked.near(world.ego.x, world.ego.y, 8).length
+    ) {
+      out.push({
+        id: "keep_present_line",
+        laneUntil,
+        law: inLane({ kind: "lane", offset: lane.lateral, vTarget: Math.min(2, snap.target?.v ?? limit) }),
+        steer: "hold the present line within the lane",
+        speed: "ease forward until there is room to steer back",
+      });
+    }
+    // (with scenery in the lane the full-metre nudges come first, so the cap on candidates below
+    // cuts half-metre ones rather than either of them)
+    const offsets = shifting ? [0] : scenery ? [0, -1.0, 1.0, -0.5, 0.5] : [0, -0.5, 0.5];
+    const lateral = lane ? Math.abs(lane.lateral) : snap.routeProj ? Math.abs(snap.routeProj.lateral) : 0;
+    if (!shifting && !scenery && (lateral > 0.5 || snap.following || snap.traffic.length || snap.roadside?.length))
+      offsets.push(-1.0, 1.0);
+    const target = snap.target ? snap.target.v : limit;
+    const speeds = new Set(
+      [0, Math.max(0, v - 3), v, Math.min(limit, v + 2), limit, target, target * 0.75].map(
+        (x) => Math.round(Math.max(0, Math.min(limit, x)) * 10) / 10,
+      ),
+    );
+    for (const d of offsets) {
+      for (const vt of [...speeds].sort((a, b) => b - a)) {
+        const name =
+          Math.abs(vt - target) < 0.15 && vt > 0.05
+            ? "target"
+            : vt <= 0.05
+              ? "stop"
+              : Math.abs(vt - target * 0.75) < 0.06
+                ? "cautious"
+                : Math.abs(vt - v) < 0.3
+                  ? "hold"
+                  : vt >= limit - 0.05
+                    ? "limit"
+                    : vt < v
+                      ? "slow"
+                      : "faster";
+        const prefix = d === 0 ? "keep_lane" : `${d < 0 ? "left" : "right"}_${Math.abs(d)}`;
+        if (d !== 0 && name !== "hold" && name !== "target") continue; // lateral shifts only at hold/target speeds
+        out.push({
+          id: `${prefix}_${name}`,
+          law: inLane({ kind: "lane", offset: d, vTarget: vt }),
+          laneUntil,
+          steer:
+            d === 0
+              ? shifting
+                ? `continue into the ${lane.from_center > keep.center ? "left" : "right"} lane`
+                : "hold lane"
+              : `shift ${Math.abs(d)} m ${d < 0 ? "left" : "right"}`,
+          speed: speedLabel(vt, v, limit),
+        });
+      }
+    }
+    // Change into a lane beside this one: to pass, to move over for a vehicle stopped at the roadside
+    // with its lights flashing, to return toward the route's lane, or to go back to the lane a change
+    // started from. The car signals and eases across over about 3.5 s, or more sharply to finish
+    // before the lane it is leaving ends; too late for that, it waits. The prediction checks the car
+    // is actually across by then (`leave`).
+    const leaving = lane?.delta ? lane.until_s - s - FRONT : Infinity;
+    const leave = lane?.delta ? { by: lane.until_s, center: lane.center } : null;
+    const len = Math.max(MIN_CHANGE_M, Math.min(laneChangeLength(v), leaving));
+    for (const side of lane ? Object.values(lane.sides) : []) {
+      if (!side.offer) continue;
+      // (a return that still leaves the car lanes away from the route's lane shares the room before the
+      // lane ends with the changes still to come)
+      const share =
+        side.offer === "return" && side.delta
+          ? Math.max(MIN_CHANGE_M, Math.min(len, leaving / (1 + Math.abs(side.delta))))
+          : len;
+      if (
+        LANE_CHANGE.some((add) =>
+          add({ snap, side, lane, limit, v, s, share, leaving, minChange: MIN_CHANGE_M, leave, speedLabel }, out),
+        )
+      )
+        continue;
+      const prepare = side.delta === 0 && lane.route_ahead && side.offer === "return";
+      const toRoute = side.delta === 0 ? (prepare ? " for the turn ahead" : " (the route's lane)") : "";
+      const style = firstHookResult(LANE_CHANGE_STYLE, snap, side);
+      const vs = new Set(
+        [
+          v,
+          Math.min(side.target_v, v + 2),
+          ...(side.offer === "pass" ? [] : [Math.max(0, v - 3)]),
+          ...(style?.target === undefined ? [] : [style.target]),
+        ].map((x) => Math.round(Math.max(0, Math.min(limit, x)) * 10) / 10),
+      );
+      for (const vt of [...vs].sort((a, b) => b - a)) {
+        if (vt <= 0.05) continue;
+        const name = Math.abs(vt - v) < 0.3 ? "hold" : vt > v ? "faster" : "slow";
+        out.push({
+          id: `change_${side.dir}_${name}`,
+          change: {
+            dir: side.dir,
+            offer: side.offer,
+            ...(prepare ? { prepare } : {}),
+            gap_ok: side.gap_ok,
+            too_late: leaving < MIN_CHANGE_M,
+            leave,
+          },
+          laneUntil: side.until_s,
+          laneTarget: side.target_v,
+          law: {
+            kind: "lane",
+            offset: side.center,
+            center: side.center,
+            lane: side.delta,
+            laneIdx: lane.route_index + side.delta,
+            chain: lane.chain,
+            fromLane: lane.delta,
+            fromIdx: lane.index,
+            vTarget: vt,
+            shift: { from: snap.routeProj.lateral, start: s, len: share },
+          },
+          steer:
+            style?.steer ??
+            (side.offer === "pass"
+              ? `change to the ${side.dir} lane to pass`
+              : side.offer === "abort"
+                ? `move back to the ${side.dir} lane`
+                : `${prepare ? "change" : "return"} to the ${side.dir} lane${toRoute}`),
+          speed: speedLabel(vt, v, limit),
+        });
+      }
+    }
+    // Stopping maneuvers stop at their mark or queue 2.5 m behind whoever is in front of it, and
+    // approach no faster than the target speed (which already allows for a slowing car ahead).
+    const approach = Math.min(limit, Math.max(target, 3));
+    const f = snap.following;
+    const queue = f ? f.s - (f.vehicle.spec || CAR).rearOverhang - FRONT - QUEUE_GAP_M : Infinity;
+    const stopAt = (mark) => Math.min(mark, queue);
+    const featureCtx = {
+      snap,
+      world,
+      FRONT,
+      horizon: HORIZON_S,
+      v,
+      limit,
+      s,
+      laneUntil,
+      nudge,
+      inLane,
+      approach,
+      queue,
+      stopAt,
+      target,
+      shifting,
+      detour,
+      passing,
+      speedLabel,
+    };
+    if (snap.intersection && snap.intersection.bumper_to_line_m > 0.3) {
+      out.push({
+        id: "stop_at_line",
+        laneUntil,
+        law: inLane({
+          kind: "lane",
+          offset: nudge,
+          vTarget: approach,
+          ...firstHookResult(LINE_STOP_BEFORE_FOLLOWER, snap),
+          ...firstHookResult(LINE_STOP, snap),
+          stopAtRoute: stopAt(snap.intersection.s_line_route - FRONT - 0.5),
+        }),
+        steer: "hold lane",
+        speed: "approach and stop at the line",
+      });
+    }
+    for (const add of CANDIDATES.junctions) add(featureCtx, out);
+    // Giving way at a two-way stop or a junction without a sign: past the line, wait where the car
+    // looks from; to look along a street it cannot see, creep up to that point.
+    const give = snap.intersection?.give_way;
+    if (
+      give &&
+      give.bumper_to_hold_m !== null &&
+      give.bumper_to_hold_m > 0.3 &&
+      (give.hold_s_route > snap.intersection.s_line_route || !give.wait_for)
+    ) {
+      const creep = !give.wait_for,
+        zone = snap.intersection.bumper_to_line_m < STOP_ZONE_M;
+      out.push({
+        id: creep ? "creep_to_look" : "wait_to_give_way",
+        laneUntil,
+        law: inLane({
+          kind: "lane",
+          vTarget: creep ? (zone ? PEEK_MPS : Math.min(limit, Math.max(target, PEEK_MPS))) : approach,
+          stopAtRoute: stopAt(give.hold_s_route - FRONT - (creep ? 0.3 : 0.5)),
+        }),
+        steer: "hold lane",
+        speed: creep
+          ? "creep forward to see along the crossing street, and stop there"
+          : "stop and give way to crossing traffic",
+      });
+    }
+    for (const add of CANDIDATES.restrictions) add(featureCtx, out);
+    // Turning left with oncoming traffic coming: wait short of its path, at the line or in the junction.
+    const oncoming = snap.intersection?.oncoming;
+    if (oncoming && oncoming.bumper_to_yield_m > 0.3) {
+      out.push({
+        id: "stop_for_oncoming",
+        laneUntil,
+        law: inLane({ kind: "lane", vTarget: approach, stopAtRoute: stopAt(oncoming.yield_s_route - FRONT - 0.5) }),
+        steer: "hold lane",
+        speed: "stop and wait for oncoming traffic before turning",
+      });
+    }
+    for (const add of CANDIDATES.beforeRunner) add(featureCtx, out);
+    for (const add of CANDIDATES.driveways) add(featureCtx, out);
+    for (const add of CANDIDATES.streetHazards) add(featureCtx, out);
+    for (const add of CANDIDATES.rearTraffic) add(featureCtx, out);
+    // A turn across cyclists riding beside the curb waits for the traffic-side cyclist.
+    const hook = snap.right_hook;
+    if (hook && hook.bumper_to_yield_m > 0.3) {
+      const leftHandTraffic = snap.route?.map?.drivingSide === "left";
+      const cyclistSide = leftHandTraffic ? "left" : "right";
+      const crossingTurn = leftHandTraffic ? "left" : "right";
+      out.push({
+        id: "stop_for_cyclist",
+        laneUntil,
+        law: inLane({ kind: "lane", vTarget: approach, stopAtRoute: stopAt(hook.yield_s_route - FRONT - 0.5) }),
+        steer: "hold lane",
+        speed: `stop and let the cyclist on the ${cyclistSide} go by before turning ${crossingTurn}`,
+      });
+    }
+    for (const add of CANDIDATES.afterRightHook) add(featureCtx, out);
+    for (const add of CANDIDATES.buses) add(featureCtx, out);
+    // A vehicle stopped at a marked crosswalk in the next lane: stop short of the crosswalk, beside
+    // it, and look before passing it.
+    const cwStop = snap.crosswalk_stop;
+    if (cwStop && cwStop.bumper_to_stop_m > 0.3) {
+      out.push({
+        id: "stop_at_crosswalk",
+        laneUntil,
+        law: inLane({ kind: "lane", vTarget: approach, stopAtRoute: stopAt(cwStop.stop_s_route - FRONT) }),
+        steer: "hold lane",
+        speed: `stop short of the crosswalk beside the stopped ${cwStop.kind}`,
+      });
+    }
+    for (const add of CANDIDATES.afterCrosswalk) add(featureCtx, out);
+    // A signal it could not clear, for traffic past the junction: wait at the line, even on a green,
+    // until there is room for all of the car beyond it.
+    const jb = snap.junction_box;
+    if (jb && jb.bumper_to_stop_m > 0.3) {
+      out.push({
+        id: "wait_short_of_junction",
+        laneUntil,
+        law: inLane({ kind: "lane", vTarget: approach, stopAtRoute: stopAt(jb.stop_s_route - FRONT) }),
+        steer: "hold lane",
+        speed: "wait at the line for room past the junction",
+      });
+    }
+    for (const add of CANDIDATES.beforeMerge) add(featureCtx, out);
+    for (const add of CANDIDATES.afterFlagger) add(featureCtx, out);
+    for (const add of CANDIDATES.beforeParking) add(featureCtx, out);
+    for (const add of CANDIDATES.parking) add(featureCtx, out);
+    for (const add of CANDIDATES.afterParking) add(featureCtx, out);
+    if (snap.pedestrian && snap.pedestrian.bumper_to_crosswalk_m > CROSSWALK_STOP_M + 0.3) {
+      out.push({
+        id: "stop_for_pedestrian",
+        laneUntil,
+        law: inLane({
+          kind: "lane",
+          vTarget: approach,
+          stopAtRoute: stopAt(snap.pedestrian.s_route - FRONT - CROSSWALK_STOP_M),
+        }),
+        steer: "hold lane",
+        speed: snap.pedestrian.mid_block ? "stop short of the crossing pedestrian" : "stop before the crosswalk",
+      });
+    }
+    // A U-turn ahead (at a dead end): stop where the car will turn round.
+    const turnIn = snap.nav?.turn_round_in_m;
+    if (turnIn !== undefined && turnIn > 0.3 && snap.nav.turn_in_m < 40) {
+      out.push({
+        id: "stop_to_turn_round",
+        laneUntil,
+        law: inLane({ kind: "lane", vTarget: approach, stopAtRoute: stopAt(s + turnIn) }),
+        steer: "hold lane",
+        speed: "stop where the car turns round",
+      });
+    }
+    // (a space to park in near the destination, say: sim/features/destination-parking.js)
+    for (const add of CANDIDATES.destination) add(featureCtx, out);
+    if (snap.nav && snap.nav.remaining_m < 40 && !REPLACES_DESTINATION_STOP.some((own) => own(featureCtx))) {
+      out.push({
+        id: "stop_at_destination",
+        laneUntil,
+        law: inLane({ kind: "lane", vTarget: approach, stopAtRoute: stopAt(snap.route.length - 1.0) }),
+        steer: "hold lane",
+        speed: "slow and stop at the destination",
+      });
+    }
+  } else {
+    // off road or off route: creep in a fan of directions, or reverse toward the nearest lane
+    const near = world.map.nearestLane(ego.x, ego.y, null, 80);
+    const target = near ? near.point : null;
+    for (const deg of [-30, -15, 0, 15, 30]) {
+      out.push({
+        id: deg === 0 ? "creep_straight" : `creep_${deg < 0 ? "right" : "left"}_${Math.abs(deg)}`,
+        law: { kind: "steer", steer: (deg * Math.PI) / 180, vTarget: 2.0 },
+        steer: deg === 0 ? "straight" : `${Math.abs(deg)} deg ${deg < 0 ? "right" : "left"}`,
+        speed: "creep 2.0",
+      });
+    }
+    out.push({
+      id: "reverse",
+      law: { kind: "reverse", target },
+      steer: "reverse toward the road",
+      speed: "reverse 2.0",
+    });
+  }
+  // Turning round where the route makes a U-turn: on offer once the car is close and slow, and then
+  // carried on until it is round, on or off the route, whatever it has stopped for meanwhile.
+  if (snap.turnaround && world.route) {
+    const turn = world.turnaround ? null : world.route.turnsAfter(s).find((t) => t.dir === "uturn");
+    if (world.turnaround || turn) {
+      out.push({
+        id: "turn_around",
+        law: world.turnaround ? { ...world.turnaround } : planTurnaround(world.route, turn),
+        steer: "turn round: a three-point turn, forward and back on full lock",
+        speed: "walking pace",
+      });
+    }
+  }
+  // (a registered feature's manoeuvre on offer once the car is where it starts, and carried on until
+  // done: parallel parking at the destination, and pulling out of the space at the start of the next
+  // drive, sim/features/destination-parking.js)
+  for (const add of MANOEUVRES) add({ snap, world }, out);
+  // Keep required stopping options when a busy street supplies many lateral alternatives, and lane
+  // changes ahead of small nudges.
+  const priority = (c) =>
+    c.law.stopAtRoute !== undefined || c.law.kind === "turnaround" || PRIORITY_IDS.has(c.id)
+      ? 0
+      : c.change
+        ? 2
+        : (c.law.offset || 0) === (c.law.center || 0)
+          ? 1
+          : 3;
+  const activeManeuver = firstHookResult(ACTIVE_MANEUVER, snap, passing);
+  const going = activeManeuver ? out.filter((c) => activeManeuver.keep(c)) : out;
+  const list = dedupe(going)
+    .sort((a, b) => priority(a) - priority(b))
+    .slice(0, 15);
+  // (what a registered feature caps every lane manoeuvre at first, whichever wins: the speed it gives way to an
+  // emergency vehicle at, say)
+  for (const adjust of ADJUST_FIRST) adjust({ snap, world }, list);
+  // (and what the registered features ask of every lane manoeuvre, a pothole's speed: sim/features/index.js)
+  for (const adjust of ADJUST_STREET_HAZARDS)
+    adjust({ snap, world, s, lateralAt, shifting, detour, passing, v, horizon: HORIZON_S }, list);
+  for (const adjust of ADJUST_LAST) adjust({ snap, world, s, lateralAt, shifting, detour, passing }, list);
+  // (well off the lane's centre, nudged over to pass something, it brakes on the line it is on, to the
+  // nearest half metre, as with scenery in the lane: steering back while braking hard would swing it
+  // into whatever it was keeping clear of)
+  // (and easing round something a registered feature puts in the lane, a pothole, it carries on round it
+  // while it brakes: sim/features/index.js)
+  let easing = null;
+  for (const keep of BRAKE_DETOUR) easing ||= keep({ snap, shifting, detour, passing, s });
+  // (a detour's own move is already in `lane.lateral`, and inLane keeps the detour: holding the line
+  // there would add the move twice)
+  const detouring = !!detour.detour || !!activeManeuver?.brake.detour;
+  const brakeLine =
+    !easing && !scenery && !shifting && !detouring && lane && Math.abs(lane.lateral) >= HOLD_LINE_M
+      ? lineOff(null)
+      : scenery
+        ? lineOff(easing?.detour || activeManeuver?.brake.detour || detour.detour)
+        : 0;
+  list.push({
+    id: "hard_brake",
+    law: {
+      ...inLane({ kind: "hard_brake", offset: brakeLine }),
+      ...(easing || {}),
+      ...activeManeuver?.brake,
+    },
+    steer: "hold lane",
+    speed: "brake hard",
+  });
+  for (const adjust of ADJUST_FINISH) adjust({ snap }, list);
+  // (a line the car cannot see past yet: a roundabout's yield line, a left turn's wait point)
+  const blind = snap.intersection?.blind_approach;
+  if (blind) {
+    const ceiling = blind.speed_mps;
+    for (const candidate of list) {
+      const { law } = candidate;
+      if (law.kind !== "lane" || law.vTarget <= ceiling) continue;
+      law.vTarget = ceiling;
+      const speed = `up to ${ceiling.toFixed(1)} m/s ${blind.for === "roundabout" ? "for the roundabout" : "until it can see oncoming traffic"}`;
+      candidate.speed = law.stopAtRoute === undefined ? speed : `${speed}, then stop`;
+    }
+  }
+  return list;
+}
+
+function dedupe(list) {
+  const seen = new Set();
+  return list.filter((c) => {
+    if (seen.has(c.id)) return false;
+    seen.add(c.id);
+    return true;
+  });
+}
+
+// Forward-simulate every candidate. Mutates each candidate with `sim` (features) and `trace` (points).
+export function simulateAll(candidates, snap, world) {
+  assertCandidateBatch(candidates);
+  const { route, map } = world;
+  const FRONT = world.ego.spec.length - world.ego.spec.rearOverhang;
+  // (what a registered feature leaves out of the predictions, or has stay where it is in them: sim/features/index.js)
+  const npcs = (snap.observed || world.visibleObstaclesNear(world.ego.x, world.ego.y, 60))
+    .filter((o) => !PREDICTION_IGNORE.some((ignore) => ignore(snap, o, world)))
+    .map((n) => {
+      const v = PREDICTION_STILL.some((still) => still(world, n)) ? 0 : n.v;
+      // (a vehicle following the car in its lane: going on at its speed, it runs into any stop the car makes,
+      // but keeping its gap is its job, so that never makes a stop the car must make unsafe: below)
+      const follower =
+        n.kind !== "pedestrian" &&
+        !!n.spec &&
+        Number.isFinite(n.psi) &&
+        n.v > 0.5 &&
+        behindInLane(world.ego, n, 60) !== null;
+      return {
+        n,
+        feature: featureObstacle(n),
+        x: n.x,
+        y: n.y,
+        vx: Math.cos(n.psi) * v,
+        vy: Math.sin(n.psi) * v,
+        follower,
+      };
+    });
+  // The people the car has seen on a crossing (someone crossing mid-block must yield to traffic). Sensing
+  // stops reporting one as in the car's way once they are past its lane (`snap.pedestrian`,
+  // sim/pedestrians.js crosswalkConflict), but the audit counts the car's front crossing behind them until
+  // they are a lane's width from it (sim/world.js auditCrosswalks): each forward sim makes that same test.
+  const walkers = npcs.filter((o) => o.n.kind === "pedestrian" && o.n.crossing && !o.n.crossing.jaywalk);
+  const startS = snap.routeProj ? snap.routeProj.s : 0;
+  const control = snap.intersection;
+  // A car well past the line is clearing the junction: a light that changes now does not stop it.
+  const directive = junctionPlan(control);
+  const decision = signalDecision(control);
+  const mustStop =
+    control &&
+    !control.clear_entered &&
+    control.bumper_to_line_m > -CLEARING_M &&
+    ((control.control === "signal" && directive?.direction === "stop") ||
+      (control.control === "signal" &&
+        !directive &&
+        ((control.signal === "red" && !redTurnAllowed(control)) ||
+          control.signal === "unknown" ||
+          (control.signal === "yellow" &&
+            (decision
+              ? decision.stop
+              : control.bumper_to_line_m > (snap.ego.v * snap.ego.v) / (2 * comfort().hardDecel) + 2)))) ||
+      (control.control === "stop" && !control.stop_completed) ||
+      waitsItsTurn(control) ||
+      (control.control === "yield" && control.cross_traffic_moving && !control.entered));
+  const currentlyOffRoad = !snap.road.on_road;
+  const ped = snap.pedestrian;
+  const oncoming = control?.oncoming || null;
+  const hook = snap.right_hook || null;
+  // where the car stops short of a crosswalk a vehicle in the next lane is stopped at
+  const cwStop = snap.crosswalk_stop?.stop_s_route ?? null;
+  // where the car waits at a signal it could not clear
+  const boxStop = snap.junction_box?.stop_s_route ?? null;
+  // where the front bumper must stop to give way, or to look before going on (see giveWayAt)
+  const give = control?.give_way?.hold_s_route != null ? control.give_way : null;
+  // where the car stops to turn round, still ahead (route arc length of the rear axle)
+  const turnAt = snap.nav?.turn_round_in_m > 0.3 ? startS + snap.nav.turn_round_in_m : null;
+  const passClearance = firstHookResult(PASS_CLEARANCE, world, snap);
+  const cyclistClearance = passClearance?.metres ?? CYCLIST_CLEARANCE_M;
+  // what the registered features check along every forward sim (sim/features/index.js): a checker each, or
+  // none, by the place its rejection takes among the others
+  const sims = {};
+  for (const [slot, list] of Object.entries(SIMS))
+    sims[slot] = list.map((prepare) => prepare(world, snap, npcs, { startS, horizon: HORIZON_S })).filter(Boolean);
+  const checks = [
+    ...sims.first,
+    ...sims.beforeOffRoad,
+    ...sims.afterCollision,
+    ...sims.beforeRunner,
+    ...sims.driveways,
+    ...sims.streetHazards,
+    ...sims.beforeEmergency,
+    ...sims.afterParkers,
+    ...sims.buses,
+    ...sims.afterCrosswalk,
+    ...sims.beforeMerge,
+    ...sims.parking,
+    ...sims.merge,
+    ...sims.afterMerge,
+    ...sims.destination,
+    ...sims.end,
+  ];
+  const wheelChecks = checks.filter((x) => x.afterLaw),
+    routeChecks = checks.filter((x) => x.along),
+    nearbyChecks = checks.filter((x) => x.near),
+    needWheels = checks.some((x) => x.wheels);
+  for (const c of candidates) {
+    const car = world.ego.clone();
+    const trace = [[car.x, car.y]];
+    let s = startS,
+      hint = snap.routeProj ? route.hint : 0;
+    let maxAccel = 0,
+      maxDecel = 0,
+      maxLat = 0,
+      minClearance = Infinity;
+    let passesCw = false,
+      passesBox = false,
+      pastTurnPoint = false,
+      lateLeaving = false,
+      pedCross = false,
+      cutsOff = false,
+      hooks = false,
+      passesHold = false,
+      pastHold = false,
+      closePass = false,
+      collision = null,
+      followerHit = null,
+      staticHit = null,
+      minGap = Infinity,
+      staysOnRoad = true,
+      staysInLane = true,
+      crosses = false,
+      lateral = 0,
+      headingErr = 0,
+      offSteps = 0;
+    for (const x of checks) x.start();
+    const steps = Math.round(HORIZON_S / SIM_DT);
+    // a law already executing keeps the frame it was chosen in (its s0)
+    const law = { ...c.law, s0: c.law.s0 ?? startS };
+    if (law.stopAtRoute !== undefined) law.stopAt = law.stopAtRoute - law.s0;
+    let bumper = walkers.length ? car.front : null;
+    for (let k = 1; k <= steps; k++) {
+      const t = k * SIM_DT;
+      const previousPose = poseOf(car);
+      const wheelsBefore = needWheels ? wheelPoints(car) : null;
+      applyLaw(car, law, route, s, SIM_DT, world);
+      if (bumper) {
+        // The front bumper crossing a crossing behind someone still on it, within a lane's width of them
+        // when it does (they walk on at their own pace, and are off it at its far end): what the audit counts.
+        const front = car.front;
+        if (!pedCross && car.v >= CROSSWALK_YIELD_MPS)
+          for (const o of walkers) {
+            const sweep = crossingSweep(bumper, front, o.n.crossing);
+            if (!sweep) continue;
+            const at = t - SIM_DT + sweep.step * SIM_DT;
+            const along = alongCrossing(o.n.crossing, sweep.len, o.x + o.vx * at, o.y + o.vy * at);
+            if (along < sweep.len && Math.abs(sweep.at - along) < CROSSWALK_YIELD_M) pedCross = true;
+          }
+        bumper = front;
+      }
+      // (a wheel going into a pothole too fast, say: sim/features/index.js)
+      for (const x of wheelChecks) x.afterLaw(car, wheelsBefore, t);
+      // Static map geometry is known even when fog or a corner hides moving traffic. Use the
+      // same footprint sweep as execution, including reverse and sideways body motion.
+      // Keep sweeping after a predicted vehicle contact, so a later static hit is still known.
+      if (!staticHit && world.staticObstacles) {
+        const hit = world.staticObstacles.sweep(previousPose, poseOf(car), car.spec);
+        if (hit)
+          staticHit = {
+            id: hit.obstacle.id,
+            t: Math.round((t - SIM_DT + hit.fraction * SIM_DT) * 10) / 10,
+            kind: hit.obstacle.kind,
+            static: true,
+          };
+        if (!collision) collision = staticHit;
+      }
+      maxAccel = Math.max(maxAccel, car.ax || 0);
+      maxDecel = Math.max(maxDecel, -(car.ax || 0));
+      maxLat = Math.max(maxLat, Math.abs(car.latAccel || 0));
+      if (route && snap.onRoute) {
+        const p = route.project(car.x, car.y, hint);
+        hint = p.index;
+        s = p.s;
+        lateral = p.lateral;
+        headingErr = wrap(car.psi - p.heading);
+        if (
+          Math.abs(lateral - lateralAt(law, s, route)) > LANE_TOL &&
+          Math.abs(lateral - laneCenterAt(law, s, route)) > LANE_TOL
+        )
+          staysInLane = false;
+        if (mustStop && !crosses && s + FRONT > control.s_line_route + 0.2) crosses = true;
+        const leave = c.change?.leave;
+        if (
+          leave &&
+          s + FRONT > leave.by &&
+          Math.abs(lateral + route.frameMove(startS, s) - leave.center) < LANE_CLEAR_M
+        )
+          lateLeaving = true;
+        if (ped && !pedCross && s + FRONT > ped.s_route - 0.8) pedCross = true;
+        // the wait point is ONCOMING_STOP_M short of oncoming traffic's path; stopping up to a metre
+        // past it (a short, slow stop overshoots) still keeps the car out of that path
+        if (oncoming && s + FRONT > oncoming.yield_s_route + ONCOMING_STOP_M - 0.5) cutsOff = true;
+        // likewise turning right across a cyclist's line of travel
+        if (hook && s + FRONT > hook.yield_s_route + HOOK_STOP_M - 0.5) hooks = true;
+        // (and where the registered features' checks look along the route: sim/features/index.js)
+        for (const x of routeChecks) x.along(s, FRONT, car, lateral, t);
+        // (likewise: 1.5 m past where it stops is still a metre short of the crosswalk)
+        if (cwStop !== null && s + FRONT > cwStop + 1.5) passesCw = true;
+        // (and here: 1.5 m past the line is still short of the street across)
+        if (boxStop !== null && s + FRONT > boxStop + 1.5) passesBox = true;
+        if (give && s + FRONT > give.hold_s_route + 0.2) pastHold = true;
+        // (stopping within PEEK_AT_M of where it looks from counts as having looked there)
+        if (give && s + FRONT > give.hold_s_route + (give.wait_for ? 0.2 : PEEK_AT_M)) passesHold = true;
+        // (a metre past it, as a short, slow stop overshoots)
+        if (turnAt !== null && s > turnAt + 1 && car.v > 0.5) pastTurnPoint = true;
+      }
+      if (k % 3 === 0 || k === steps) {
+        const rd = surfaceDistance(map, car.x, car.y);
+        if (rd.distance > 0.8) {
+          staysOnRoad = false;
+          offSteps++;
+        }
+        const box = car.obb();
+        const c = Math.cos(car.psi),
+          sn = Math.sin(car.psi);
+        for (const o of npcs) {
+          const predict = o.feature?.predict;
+          const ob = predict ? predict(o.n, t) : o.n.obb();
+          if (!predict) ob.center = [o.x + o.vx * t + (ob.center[0] - o.n.x), o.y + o.vy * t + (ob.center[1] - o.n.y)];
+          // gap to a vehicle in the car's path (one alongside, like a parked car, does not count)
+          const dx = ob.center[0] - box.center[0],
+            dy = ob.center[1] - box.center[1];
+          const ahead = dx * c + dy * sn,
+            side = Math.abs(dx * sn - dy * c);
+          if (ahead > 0 && side < box.halfWidth + ob.halfWidth + 0.3) {
+            const gap = ahead - box.halfLength - ob.halfLength;
+            if (gap < minGap) minGap = gap;
+          }
+          if (Math.abs(ahead) < box.halfLength + ob.halfLength + 1)
+            minClearance = Math.min(minClearance, Math.max(0, side - box.halfWidth - ob.halfWidth));
+          // passing a cyclist needs the minimum passing distance: a metre (and with passing cyclists on,
+          // 1.5 m above 50 km/h)
+          const meeting = o.feature?.oncoming?.(o.n, car);
+          if (
+            o.n.kind === "bike" &&
+            !meeting &&
+            Math.abs(ahead) < box.halfLength + ob.halfLength &&
+            side - box.halfWidth - ob.halfWidth < cyclistClearance
+          )
+            closePass = true;
+          for (const check of nearbyChecks)
+            check.near(car, box, o.n, ob, ahead, side, meeting, k === steps, lateral, law);
+          // (what a registered feature stands in the road, a closed road's barricade, stands where it is, like
+          // scenery: sim/features/index.js)
+          const fixed = !!o.feature?.fixed;
+          if (fixed && !staticHit && obbOverlap(box, ob, 0.3))
+            staticHit = { id: o.n.id, t: Math.round(t * 10) / 10, kind: o.n.kind, static: true };
+          if (!collision && obbOverlap(box, ob, 0.3)) {
+            const hit = fixed
+              ? staticHit
+              : {
+                  id: o.n.id,
+                  t: Math.round(t * 10) / 10,
+                  kind: Math.abs(wrap(o.n.psi - car.psi)) < Math.PI / 4 ? "rear_end" : "crossing",
+                };
+            if (o.follower && !fixed && car.v >= 0) followerHit ||= hit;
+            else collision = hit;
+          }
+        }
+      }
+      trace.push([car.x, car.y]);
+    }
+    // past the point it looks from and still moving: it has not stopped there to look
+    if (pastHold && car.v > 0.2) passesHold = true;
+    // A stop the car must make: for a person, a guard, a train, or at a line it must stop at (not at a line
+    // it could drive through; at the line, giving way where there is no sign or signal, too: the case Rules
+    // stops at the line for). (In a bus lane while it is in effect, the car may still make one: below.)
+    const obliged =
+      c.law.stopAtRoute != null &&
+      c.id !== "stop_at_destination" &&
+      (c.id !== "stop_at_line" ||
+        !!mustStop ||
+        !!(control?.give_way?.wait_for && control.give_way.hold_s_route === control.s_line_route));
+    // A follower running into such a stop, or into any slowing short of a line the car must stop at, is the
+    // follower's to avoid: it never makes that unsafe. Into anything else, it does.
+    if (!collision && followerHit && !obliged && !(mustStop && !crosses)) collision = followerHit;
+    c.trace = trace;
+    c.sim = {
+      max_accel: maxAccel,
+      max_decel: maxDecel,
+      max_lateral_accel: maxLat,
+      min_clearance_m: minClearance,
+      end_speed: car.v,
+      progress_m:
+        route && snap.onRoute ? s - startS : Math.hypot(car.x - snap.ego.x, car.y - snap.ego.y) * (car.v >= 0 ? 1 : -1),
+      lane_err_end: lateral - laneCenterAt(law, s, route),
+      heading_err_deg: (headingErr * 180) / Math.PI,
+      stays_on_road: staysOnRoad,
+      stays_in_lane: staysInLane,
+      crosses_stop_line: crosses,
+      collision,
+      static_collision: staticHit,
+      min_gap_m: minGap,
+      off_road_fraction: offSteps / Math.ceil(steps / 3),
+      end: [car.x, car.y],
+    };
+    assertPrediction(c);
+    // A lane beside the route's lane must leave room to change back before it ends (a turn, a
+    // junction where the lanes change, or the destination): one lane change for each lane between
+    // it and the route's. Braking is always allowed, and so is a change toward the route's lane,
+    // which only leaves the car fewer lanes to cross.
+    const laneEnds =
+      Number.isFinite(c.laneUntil) &&
+      route &&
+      snap.onRoute &&
+      c.law.kind !== "hard_brake" &&
+      c.change?.offer !== "return" &&
+      s + FRONT + Math.max(1, Math.abs(c.law.lane || 0)) * laneChangeLength(car.v) + LANE_RETURN_MARGIN_M > c.laneUntil;
+    // (a closed road's barricade ahead, say: going on into it is, first of all, onto a closed road)
+    let reject = rejectBy(sims.first, c);
+    if (reject);
+    else if (collision) reject = "collision";
+    else if ((reject = rejectBy(sims.afterCollision, c)));
+    else if ((reject = firstHookResult(CANDIDATE_LANE_REJECT, snap, c, obliged)));
+    else if (c.change && !c.change.gap_ok) reject = "lane_change_gap";
+    else if (c.change && (c.change.too_late || lateLeaving)) reject = "lane_change_too_late";
+    else if (laneEnds) reject = "must_return_to_route_lane";
+    else if (
+      snap.visibility &&
+      car.v > snap.visibility.safe_speed_mps + 0.5 &&
+      car.v >= snap.ego.v - 0.5 &&
+      c.law.kind !== "hard_brake"
+    )
+      reject = "visibility_stopping_distance";
+    else if (closePass && c.law.kind !== "hard_brake") reject = passClearance?.rejection ?? "passes_cyclist_too_close";
+    else if ((reject = rejectBy(sims.beforeOffRoad, c)));
+    else if (!staysOnRoad && !currentlyOffRoad && c.law.kind !== "hard_brake") reject = "off_road";
+    else if (crosses)
+      reject =
+        directive?.rejection ??
+        (control.control === "signal"
+          ? "runs_red"
+          : control.control === "yield" || control.stop_completed
+            ? "fails_to_yield"
+            : "runs_stop");
+    else if (pedCross && c.law.kind !== "hard_brake") reject = "fails_to_yield_to_pedestrian";
+    else if (cutsOff && c.law.kind !== "hard_brake") reject = "fails_to_yield_to_oncoming";
+    else if (hooks && c.law.kind !== "hard_brake") reject = "fails_to_yield_to_cyclist";
+    else if ((reject = rejectBy(sims.beforeRunner, c)));
+    else if ((reject = rejectBy(sims.driveways, c)));
+    else if ((reject = rejectBy(sims.streetHazards, c)));
+    else if ((reject = rejectBy(sims.beforeEmergency, c)));
+    else if ((reject = rejectBy(sims.afterParkers, c)));
+    else if ((reject = rejectBy(sims.buses, c)));
+    else if (passesCw && c.law.kind !== "hard_brake") reject = "passes_car_stopped_at_crosswalk";
+    else if ((reject = rejectBy(sims.afterCrosswalk, c)));
+    else if (passesBox && c.law.kind !== "hard_brake") reject = "blocks_junction";
+    else if ((reject = rejectBy(sims.beforeMerge, c)));
+    else if ((reject = rejectBy(sims.parking, c)));
+    else if ((reject = rejectBy(sims.merge, c)));
+    else if ((reject = rejectBy(sims.afterMerge, c, s, FRONT, lateral)));
+    else if (passesHold && c.law.kind !== "hard_brake")
+      reject = give.wait_for ? "fails_to_yield" : "enters_unseen_junction";
+    else if (pastTurnPoint && c.law.kind === "lane") reject = "passes_turn_round_point";
+    else if ((reject = rejectBy(sims.destination, c)));
+    else if ((reject = rejectBy(sims.end, c)));
+    c.reject = reject;
+    c.eligible = !reject;
+    delete c.flagged; // a new guarded prediction replaces a previous open-track advisory
+  }
+  // (and what a registered feature lets stand once every candidate is judged: sim/features/index.js)
+  for (const settle of SETTLE) settle(snap, candidates);
+  for (const x of checks) x.settle?.(candidates);
+  const rejected = {};
+  for (const c of candidates) if (c.reject) rejected[c.reject] = (rejected[c.reject] || 0) + 1;
+  return { eligible: candidates.filter((c) => c.eligible), rejected, mustStop: !!mustStop };
+}
+
+// Re-simulate only the currently executing law against fresh traffic: returns a hazard or null.
+export function pathHazard(executing, snap, world) {
+  if (!executing?.candidate) return null;
+  const c = { id: executing.candidate.id, law: executing.law || executing.candidate.law };
+  simulateAll([c], snap, world);
+  if (c.sim.collision) return { id: c.sim.collision.id, in_s: c.sim.collision.t, kind: c.sim.collision.kind };
+  return null;
+}

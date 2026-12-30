@@ -1,0 +1,2089 @@
+import { snapshotIssues } from "./snapshot-validation.js";
+
+export { snapshotIssues } from "./snapshot-validation.js";
+// What the car "senses" each decision: everything below is computed by code from the world and
+// handed to the brains. Distances in meters, speeds in m/s, ego frame: ahead (+forward), right (+).
+
+import { CAR, comfort } from "../sim/vehicle.js";
+import { corridorQuery } from "../sim/collision.js";
+import { advanceHolds, approachPhase, movementSignal, protectedLeft, STOP_ZONE_M } from "../sim/signals.js";
+import { wrap } from "../sim/world.js";
+import { curveProfileSpeed, detourAt, laneCenterAt, laneChangeLength } from "../sim/controller.js";
+import { ringBusy, ringJoining, ringLookPoint } from "../sim/roundabout.js";
+import { crosswalkConflict, kerbConflict } from "../sim/pedestrians.js";
+import { PREPARE_LANE_M } from "../map/route.js";
+import { headingAt, pointAt } from "../map/mapdata.js";
+import { current as weather } from "../sim/weather.js";
+import { DAYLIGHT_RANGE_M } from "../sim/visibility.js";
+import { approachTo, outranks, PEEK_AT_M } from "../sim/priority.js";
+import { TURN_ROUND_START_M, TURN_ROUND_OFFER_MPS, turnaroundStopS } from "../sim/turnaround.js";
+import { HOLD_M, canStopShort, crosswalksAlong, looked, stoppedAt } from "../sim/crosswalk.js";
+import { ZONE_LIMIT_MPS, ZONE_NAMES, inEffect } from "../sim/speed-zones.js";
+import { ROOM_M as BOX_ROOM_M, boxBlocker, routeBoxAhead } from "../sim/junction-box.js";
+import {
+  alternateSignal,
+  clearingLimits,
+  signalDecision,
+  extraRedTurn,
+  redTurnAllowed,
+  specialSignalPhase,
+  controlDirection,
+  firstHookResult,
+  phaseBansRedTurns,
+  featureOptionalDetour,
+  laneControlDetour,
+  primaryDetour,
+  isParkingTraffic,
+  isTrafficObstacle,
+  FEATURE_SNAPSHOT_FIELDS,
+  featureObstacle,
+  hooks,
+  junctionPlan,
+} from "../sim/features/index.js";
+
+// The registered features' sensing (sim/features/index.js), each where that feature's own code used to be:
+// what it adds to the snapshot, the speed ceiling, the target speed and the hazard flags.
+const SENSE_SIGNAL_CONTROL = hooks("senseSignalControl");
+const INTERSECTION_FIELDS_AFTER_RIGHT = hooks("intersectionFields", "afterRightTurn");
+const SENSE = {
+  beforeLaneState: hooks("sense", "beforeLaneState"),
+  afterRightHook: hooks("sense", "afterRightHook"),
+  buses: hooks("sense", "buses"),
+  afterPedestrians: hooks("sense", "afterPedestrians"),
+  afterCrosswalk: hooks("sense", "afterCrosswalk"),
+  beforeWorkZone: hooks("sense", "beforeWorkZone"),
+  beforeTarget: hooks("sense", "beforeTarget"),
+  end: hooks("sense"),
+  beforeParking: hooks("sense", "beforeParking"),
+  afterParking: hooks("sense", "afterParking"),
+  parking: hooks("sense", "parking"),
+  afterCalming: hooks("sense", "afterCalming"),
+  beforeRunner: hooks("sense", "beforeRunner"),
+  following: hooks("sense", "following"),
+  driveways: hooks("sense", "driveways"),
+  streetHazards: hooks("sense", "streetHazards"),
+  late: hooks("sense", "late"),
+  junctions: hooks("sense", "junctions"),
+  blindSpots: hooks("sense", "blindSpots"),
+  destination: hooks("sense", "destination"),
+};
+const LIMIT = {
+  beforeBlindSpots: hooks("limit", "beforeBlindSpots"),
+  beforeWorkZone: hooks("limit", "beforeWorkZone"),
+  beforeParking: hooks("limit", "beforeParking"),
+  passing: hooks("limit", "passing"),
+  beforeRunner: hooks("limit", "beforeRunner"),
+  driveways: hooks("limit", "driveways"),
+  streetHazards: hooks("limit", "streetHazards"),
+  parking: hooks("limit", "parking"),
+};
+const TARGET = {
+  afterBus: hooks("target", "afterBus"),
+  afterLeader: hooks("target", "afterLeader"),
+  beforeCrosswalk: hooks("target", "beforeCrosswalk"),
+  beforeParking: hooks("target", "beforeParking"),
+  beforeMerge: hooks("target", "beforeMerge"),
+  beforeParked: hooks("target", "beforeParked"),
+  buses: hooks("target", "buses"),
+  afterCrosswalk: hooks("target", "afterCrosswalk"),
+  afterSchoolBus: hooks("target", "afterSchoolBus"),
+  streetcars: hooks("target", "streetcars"),
+  parking: hooks("target", "parking"),
+  beforeCurve: hooks("target", "beforeCurve"),
+  beforeRoadside: hooks("target", "beforeRoadside"),
+  restrictions: hooks("target", "restrictions"),
+  driveways: hooks("target", "driveways"),
+  streetHazards: hooks("target", "streetHazards"),
+  beforeEmergency: hooks("target", "beforeEmergency"),
+  beforeRunner: hooks("target", "beforeRunner"),
+  blindSpots: hooks("target", "blindSpots"),
+  destination: hooks("target", "destination"),
+};
+const LANE_GAP_BLOCKED = hooks("laneGapBlocked");
+const LANE_TARGET_FIELDS = hooks("laneTargetFields");
+const LANE_PASS_BLOCKED = hooks("lanePassBlocked");
+const FINISH_LANES = hooks("finishLanes");
+const LANE_OFFER = hooks("laneOffer");
+const LANE_OFFER_BLOCKED = hooks("laneOfferBlocked");
+const AFTER_PASSING = hooks("laneOffer", "afterPassing");
+const ROUTE_RED_BANS = hooks("routeTurnOnRedBlocked");
+const SENSE_RED_TURN = hooks("senseRedTurn");
+const FOLLOWING_POLICY = hooks("followingPolicy");
+const STANDING_VEHICLE_LABELS = hooks("standingVehicleLabel");
+const CROSSWALK_VEHICLE = hooks("crosswalkVehicle");
+const VEHICLE_LABELS = hooks("vehicleLabel");
+const HAZARD = {
+  afterRightHook: hooks("hazard", "afterRightHook"),
+  buses: hooks("hazard", "buses"),
+  afterCrosswalk: hooks("hazard", "afterCrosswalk"),
+  beforeWorkZone: hooks("hazard", "beforeWorkZone"),
+  parkingApproach: hooks("hazard", "parkingApproach"),
+  afterParking: hooks("hazard", "afterParking"),
+  parking: hooks("hazard", "parking"),
+  beforeRunner: hooks("hazard", "beforeRunner"),
+  driveways: hooks("hazard", "driveways"),
+  streetHazards: hooks("hazard", "streetHazards"),
+  rearTraffic: hooks("hazard", "rearTraffic"),
+  late: hooks("hazard", "late"),
+  blindSpots: hooks("hazard", "blindSpots"),
+  destination: hooks("hazard", "destination"),
+};
+// (and how slowly and gently it crosses a junction over what a registered feature makes slippery)
+const TURN_PACE = hooks("turnPace");
+// (and the move inside its lane a registered feature has it make, over toward the middle between
+// snowbanks, say; and what hides a street from it)
+const FOLLOWING_OMITTED = hooks("followingOmitted");
+const FOLLOWING_EXCLUSION = hooks("followingExclusion");
+const DETOURS = hooks("detour"),
+  PASSING_DETOURS = hooks("detour", "parking"),
+  BLOCKS_VIEW = hooks("blocksView");
+export const featureDetour = (snap) => {
+  for (const d of DETOURS) {
+    const x = d(snap);
+    if (x) return x;
+  }
+  return null;
+};
+export const featurePassingDetour = (snap) => firstHookResult(PASSING_DETOURS, snap);
+const CONTROL_SENSE = hooks("controlSense");
+const ROUTE_CONTROL_SENSE = hooks("routeControlSense");
+const INTERSECTION_FIELDS_BEFORE_LINE = hooks("intersectionFields", "beforeLine");
+const INTERSECTION_FIELDS_AFTER_ENTRY = hooks("signalEntryFields");
+const VISIBLE_SIGNAL_POLICY = hooks("visibleSignalPolicy");
+const PRIORITY_JUNCTION = hooks("priorityJunction");
+const PRIORITY_TRAFFIC_OUTSIDE = hooks("priorityTrafficOutside");
+// What a registered feature lets road vehicles hide along a lane the car must give way to, or null when
+// nothing but buildings, weather and light limit what it sees there (hidden traffic,
+// sim/features/hidden-hazards.js): { laneSight(world, observer, lane, from, far) }.
+const TRAFFIC_SIGHT = hooks("trafficSight");
+const trafficSight = (world) => firstHookResult(TRAFFIC_SIGHT, world);
+
+export const LOOK_AHEAD_CONTROL_M = 80;
+export const TRAFFIC_RADIUS_M = 60;
+const YIELD_ENTRY_MPS = 4.0;
+const PED_LOOK_M = 45;
+const CROSS_ETA_S = 4.5;
+export const CROSSWALK_STOP_M = 2.0; // stop this far short of a crosswalk centerline
+// Lane changes: no new pass within 25 m of a stop line or inside a junction, and no change at all in
+// the last 8 m before a line. A gap needs 6 m plus 2 s of closing speed ahead and 2.5 s behind.
+const PASS_JUNCTION_M = 25;
+const CHANGE_JUNCTION_M = 8;
+const LANE_GAP_M = 6;
+const GAP_AHEAD_S = 2.0;
+const GAP_BEHIND_S = 2.5;
+export const LANE_CLEAR_M = 2.2; // a car this far across has left its old lane
+const SHIFT_DONE_M = 0.15; // a lane change this close to the new lane's centre is over
+// Turning left at a signal: oncoming traffic has the right of way. The car turns in front of an
+// oncoming vehicle only if it would clear that vehicle's path (6 m past the junction's centre, plus
+// its own length, taking the turn at up to 6 m/s and pulling away at 2 m/s^2) 1.5 s before the
+// vehicle gets there, or 0.75 s once it is already moving through the turn. Otherwise it waits
+// 1.5 m short of that path: at the line, or inside the junction if it is already in it. A vehicle
+// counts while it heads within 60 deg of straight at the car's approach and comes toward the
+// junction, and while it is in the junction (12 m of its centre) turning, unless it signals a left
+// turn of its own from its leftmost lane within 40 m (opposing left turns pass in front of each
+// other), is braking to stop short, or
+// is better aligned with coming down the street the car turns into (on a street that bends at the
+// junction, that is the oncoming lane of the car's own street and never crosses its path).
+const ONCOMING_LOOK_M = 90;
+const ONCOMING_CONE = Math.PI / 3;
+const JUNCTION_BOX_M = 12;
+const TURN_MPS = 6;
+const TURN_ACCEL = 2.0;
+const CLEAR_PAST_M = 6;
+const GAP_MARGIN_S = 1.5;
+const GAP_KEEP_S = 0.75;
+export const ONCOMING_STOP_M = 1.5;
+// What the car's approach shows under an advance green (sim/signals.js approachPhase), as sensed.
+const ADVANCE_LIGHTS = { advance: "flashing_green", arrow: "left_arrow", arrow_yellow: "left_arrow_yellow" };
+const NEXT_CONTROL_M = 30;
+const LEFT_SIGNAL_M = 40;
+// A car this far past a stop line is inside the junction and clears it: a light that changes or a
+// stop it overshot no longer holds it. Just past the line (an overshoot) it still does.
+export const CLEARING_M = 3;
+// An oncoming vehicle pulling away from its line (or any vehicle speeding up) is assumed to keep
+// accelerating, at no more than this, up to its street's limit.
+const ETA_ACCEL_MAX = 2.5;
+// Turning right on a red light, where the map allows it: after a full stop at the line, the car
+// turns only when nothing it must yield to is in the way. Traffic from the left (heading within
+// 45 deg of the street the car turns into, coming toward the junction) must not be due at the
+// junction before the car's rear has passed its centre (pulling away as for a left turn) plus 2 s,
+// about 6 s from a stop; nothing may be moving across the junction itself (12 m of its centre); no
+// pedestrian may be crossing ahead of it in the junction or waiting at a crosswalk it crosses whose
+// walk signal comes on within 4 s; and the car must see along the street to its left as far as
+// traffic at that street's limit covers in that time, or as far as it ever sees (80 m in clear
+// daylight), so fog, rain, snow and darkness rule it out. Once moving past the line it carries on.
+const RTOR_MARGIN_S = 2;
+const RTOR_CONE = Math.PI / 4;
+const RTOR_LOOK_M = 150;
+const RTOR_WALK_S = 4;
+const RTOR_PAST_M = 20;
+// Giving way at a two-way stop, once the stop is made, and at a junction without a sign or signal
+// (sim/priority.js). The car waits for a vehicle with the right of way over it that would reach the
+// junction (within 6 m of its centre) before the car has crossed it (its rear past the far side of
+// the widest crossing road, pulling away at 2 m/s^2 up to its street's limit, or at most 6 m/s
+// turning) plus 1.5 s, or 2 s from a stop; for anything moving across the junction; and for any
+// vehicle crossing its path due there within 2 s, whoever has the right of way. Within 40 m of the
+// line it also looks along each street with the right of way over it, as far as that traffic
+// covers in the same time (at its street's limit, slowed for the weather), within what it can see
+// at all (so fog and darkness shorten the look rather than rule the junction out). Where a building
+// hides that view, it slows so it can stop, then creeps forward at 1.5 m/s to look, no further than
+// 0.3 m short of the crossing road's asphalt. Stopped there (within 1 m of it), it goes once nothing
+// it can see is coming. Past that point it has committed and carries on.
+const GIVE_WAY_MARGIN_S = 1.5;
+const GIVE_WAY_REST_S = 2.0;
+const IMMEDIATE_S = 2.0;
+const VIEW_CHECK_M = 40;
+const VIEW_STEP_M = 5;
+export const PEEK_MPS = 1.5;
+// With hidden traffic (a registered feature's trafficSight, sim/hidden-traffic.js), a vehicle's body
+// may hide those streets' lanes too. Then, stopped where it looks from, the car waits up to 8 s for the view to clear
+// before going once nothing it can see is coming, as it does past a building.
+const HIDDEN_HOLD_S = 8;
+// Turning right, the car yields to a cyclist on its right going its way (a right hook): one clear
+// of the car's lane line, so passing it on the right rather than following it, heading within 30
+// deg of the street the car turns from, and coming toward the corner. The car turns in front of it
+// only if it would clear the cyclist's line of travel (the car's front at the first point of its
+// path within half the two widths plus 0.5 m of that line, then twice that and its own length,
+// taking the turn as for a left one) 1.5 s before the cyclist gets there, or 0.75 s once moving
+// into the turn. Otherwise it waits 1 m short of that point. It looks for the turn within 45 m and
+// for cyclists up to 30 m behind its rear; only cyclists it can see count.
+const HOOK_TURN_M = 45;
+const HOOK_BEHIND_M = 30;
+const HOOK_CONE = Math.PI / 6;
+export const HOOK_STOP_M = 1.0;
+const HOOK_SIDE_M = 6; // (on its street: no further right than this)
+
+// Read the lead vehicle in the projected driving corridor. Manual measurement uses the
+// current lane without asking the planner to update any of its yield or manoeuvre state.
+function followingInLane(ego, route, p, lane, vehicles, frame, snap) {
+  const FRONT = ego.spec.length - ego.spec.rearOverhang;
+  const center = snap ? lane.center : p.lateral;
+  const clearS = lane.from_center !== null ? laneClearS(lane.shift, lane.from_center, lane.center) : -Infinity;
+  const inOrigin = (a) =>
+    lane.from_center !== null &&
+    Math.abs(p.lateral - lane.from_center) < LANE_CLEAR_M &&
+    Math.abs(a.lateral - lane.from_center) <= 1.7 &&
+    a.s - (a.vehicle.spec || CAR).rearOverhang < clearS + FRONT + 2;
+  const excluded = snap ? firstHookResult(FOLLOWING_EXCLUSION, snap) : null;
+  const ahead = corridorQuery(
+    route,
+    p.s + FRONT - 1,
+    p.s + TRAFFIC_RADIUS_M,
+    3.2 + (lane.from_center !== null ? Math.abs(lane.center - lane.from_center) : 0),
+    vehicles,
+    p.index,
+    center,
+    frame,
+  )
+    .filter((a) =>
+      snap
+        ? Math.abs(a.lateral - center) <= 1.7 ||
+          inOrigin(a) ||
+          (a.vehicle.pull && a.vehicle.v > 0.2) ||
+          isParkingTraffic(a.vehicle)
+        : Math.abs(a.lateral - center) < (ego.spec.width + (a.vehicle.spec || CAR).width) / 2,
+    )
+    .filter((a) => !(Math.abs(a.vehicle.v) > 1 && Math.abs(wrap(a.vehicle.psi - ego.psi)) > (Math.PI * 5) / 6))
+    .filter((a) => excluded === null || a.vehicle.id !== excluded)
+    .filter((a) => !FOLLOWING_OMITTED.some((omit) => omit(snap, a.vehicle)));
+  if (ahead.length) {
+    const lead = ahead[0];
+    const gap = lead.s - p.s - FRONT - (lead.vehicle.spec || CAR).rearOverhang;
+    return {
+      id: lead.vehicle.id,
+      gap_m: gap,
+      speed: lead.vehicle.v,
+      closing_mps: ego.v - lead.vehicle.v,
+      vehicle: lead.vehicle,
+      s: lead.s,
+      kind: lead.vehicle.pull
+        ? "pulling out"
+        : isParkingTraffic(lead.vehicle)
+          ? "parking car"
+          : lead.vehicle.kind === "door"
+            ? "open door"
+            : lead.vehicle.kind === "bike"
+              ? "cyclist"
+              : featureObstacle(lead.vehicle)?.label || (lead.vehicle.parked ? "parked car" : "car"),
+    };
+  }
+  return null;
+}
+
+export function drivenMetricSnapshot(world) {
+  const { ego, route } = world;
+  if (!route) return null;
+  const p = route.project(ego.x, ego.y, route.hint);
+  if (!p || !Number.isFinite(ego.psi - p.heading) || !Number.isFinite(p.distance) || !Number.isFinite(p.s)) return null;
+  if (!onRoute(p.distance, wrap(ego.psi - p.heading))) return null;
+  const lane = laneState(route, p);
+  const vehicles = world
+    .visibleObstaclesNear(ego.x, ego.y, TRAFFIC_RADIUS_M)
+    .filter((o) => o.kind !== "pedestrian" && isTrafficObstacle(o));
+  return {
+    routeProj: p,
+    lane,
+    onRoute: true,
+    // Measure following from the car's actual lateral position and body width.
+    following: followingInLane(ego, route, p, lane, vehicles, (s) => route.frameMove(p.s, s), null),
+  };
+}
+
+function onRoute(distance, headingError) {
+  return distance < 25 && Math.abs(headingError) < (Math.PI * 100) / 180;
+}
+
+// Coming up to a roundabout's yield line in fog or after dark, the car may not yet see as far round
+// the ring as a vehicle that would hold the entry can be (`ringLookPoint`). A ring it cannot see is
+// not an empty one: from where it would have to start slowing to stop at the line (its stopping
+// distance at an easy rate, and a second to react), the car takes the unseen ring as occupied, so it
+// slows as for a stop until the ring comes into view, and goes on if it is then clear. Short of the
+// stop zone only: at the line it has seen what it can, and goes by the traffic it sees, as before.
+const SIGHT_REACTION_S = 1;
+function ringUnseen(world, look, bumperToLine) {
+  const { ego, visibility } = world;
+  if (bumperToLine < STOP_ZONE_M) return false;
+  const v = Math.max(0, ego.v);
+  if (bumperToLine - 0.5 > (v * v) / (2 * comfort().decel) + v * SIGHT_REACTION_S) return false;
+  return !visibility.canSee(ego, ...look);
+}
+
+// Where the car would be, as an observer, with its front bumper at `frontAt` along its route: on the
+// same line across the lane and at the same angle to it as now.
+function poseAt(world, frontAt, projection) {
+  const { ego, route } = world;
+  const s = Math.max(0, frontAt - (ego.spec.length - ego.spec.rearOverhang));
+  const [x, y] = route.offsetPointAt(s, projection.lateral - route.frameMove(projection.s, s));
+  return { x, y, psi: route.headingAt(s) + wrap(ego.psi - projection.heading) };
+}
+const seesAll = (world, observer, looks) => looks.every((look) => world.visibility.canSee(observer, ...look));
+
+// Coming up to a line the car must look past before it goes on (a roundabout's yield line, the point
+// it waits at to turn left across oncoming traffic), with points beyond it (`looks`) that it must see:
+// if one is still hidden where the stop zone before the line starts, be ready to creep when the hold
+// for limited sight releases there. Approaches already clear at that point can proceed normally.
+// A speed ceiling, or null. Within the zone the latch (World.sightCrawl, set by the autopilot on a
+// driving step) keeps walking pace up to the line once it has applied there.
+function blindApproachSpeed(world, looks, lineS, bumperToLine, projection) {
+  const { ego, route } = world;
+  const inZone = bumperToLine >= 0 && bumperToLine <= STOP_ZONE_M;
+  const crawl = world.sightCrawl;
+  if (inZone && crawl?.route === route && crawl.lineS === lineS) return PEEK_MPS;
+  if (bumperToLine < 0 || bumperToLine > 4 * STOP_ZONE_M) return null;
+  // The projection can see farther than the driver, for example when glare only affects the ego.
+  const blindNow = inZone && !seesAll(world, ego, looks);
+  if (!blindNow && seesAll(world, poseAt(world, lineS - STOP_ZONE_M, projection), looks)) return null;
+  const room = Math.max(0, bumperToLine - STOP_ZONE_M);
+  return Math.hypot(PEEK_MPS, stopSpeedFor(room, comfort().decel * 0.65));
+}
+
+function crossingTraffic(world, control, entry, junction, bumperToLine, visibleNpcs, projection) {
+  const { ego, map } = world;
+  let crossTraffic = false;
+  let approachSpeed = null;
+  const rb = control.type === "yield" ? map.roundabouts.get(control.roundabout) : null;
+  // yielding at a roundabout: look further round the ring the longer the car needs to reach the line
+  // (and for a vehicle about to come into the ring at another entry: it will be in it first)
+  if (rb) {
+    const edge = map.edges.get(entry.edge),
+      node = map.nodes.get(edge.to),
+      extra = Math.min(4, Math.max(0, bumperToLine) / Math.max(1, ego.v));
+    const look = ringLookPoint(rb, node, edge.limit || 8.3);
+    const speed = blindApproachSpeed(world, [look], entry.sRoute, bumperToLine, projection);
+    if (speed !== null)
+      approachSpeed = { speed_mps: speed, s_route: entry.sRoute, bumper_m: bumperToLine, for: "roundabout" };
+    crossTraffic =
+      ringBusy(rb, node, visibleNpcs, null, extra) ||
+      (bumperToLine > 0 && ringJoining(rb, node, visibleNpcs, extra)) ||
+      ringUnseen(world, look, bumperToLine);
+  } else if (junction) {
+    // crossing traffic in the junction, or heading for it and due within a few seconds (at a
+    // two-way stop the through road does not stop, so its traffic must be waited for)
+    for (const n of visibleNpcs) {
+      if (Math.abs(n.v) < 0.5) continue;
+      const diff = Math.abs(wrap(n.psi - ego.psi));
+      if (diff <= Math.PI / 6 || diff >= (Math.PI * 5) / 6) continue;
+      const dx = junction[0] - n.x,
+        dy = junction[1] - n.y,
+        d = Math.hypot(dx, dy);
+      const closing = (dx * Math.cos(n.psi) + dy * Math.sin(n.psi)) / Math.max(d, 1e-6);
+      if (d < 20 || (closing > 0.7 && d < 60 && d / n.v < CROSS_ETA_S)) {
+        crossTraffic = true;
+        break;
+      }
+    }
+  }
+  return { crossTraffic, rb, approachSpeed };
+}
+
+function senseRouteControls(world, snap, p, frontS, visible, visibleNpcs) {
+  const { ego, map, route } = world;
+  for (const sense of ROUTE_CONTROL_SENSE) sense(world, snap, p, frontS);
+  for (let k = 0; k < route.controls.length; k++) {
+    const c = route.controls[k],
+      next = route.controls[k + 1];
+    const inter = c.control.type === "signal" ? map.intersections.get(c.control.id) : null;
+    const junction = inter ? [inter.x, inter.y] : c.junction;
+    const directive = inter ? firstHookResult(CONTROL_SENSE, world, c, frontS) : null;
+    const phaseOverride = inter ? alternateSignal(world, inter.id) : null;
+    const replacement =
+      !directive && phaseOverride && world.visibility.canSee(ego, ...junction)
+        ? firstHookResult(SENSE_SIGNAL_CONTROL, world, c, phaseOverride)
+        : null;
+    const policy = !directive && inter ? firstHookResult(VISIBLE_SIGNAL_POLICY, world, c, inter) : null;
+    const control = replacement?.control ?? policy?.control ?? c.control;
+    const crossesOncoming = map.drivingSide === "left" ? c.turn === "right" : c.turn === "left";
+    const leftTurn =
+      (control.type === "signal" || control.type === "stop" || control.type === "uncontrolled") &&
+      (crossesOncoming || c.turn === "uturn") &&
+      c.sJunction !== null;
+    // already through this one (a left turn stays in view until the car is past oncoming traffic,
+    // unless the next control is coming up)
+    if (
+      c.sRoute + 12 < frontS &&
+      !(leftTurn && frontS < c.sJunction + JUNCTION_BOX_M && !(next && next.sRoute - frontS < NEXT_CONTROL_M))
+    )
+      continue;
+    if (c.sRoute - frontS > LOOK_AHEAD_CONTROL_M) break;
+    // (the nearest junction, for lane changes, even when a control beyond it is the one reported)
+    if (snap.control_line_m === null) snap.control_line_m = c.sRoute - frontS;
+    const bumperToLine = c.sRoute - frontS;
+    // (the light for the way the car goes: under a left arrow only a left turn has a green; and
+    // whether an advance green shows, or holds the car while the approach opposite has it)
+    const shows =
+      inter && !replacement && junction && world.visibility.canSee(ego, ...junction)
+        ? approachPhase(inter, c.edge, world.t)
+        : null;
+    if (policy?.speed !== undefined) snap.limit = Math.min(snap.limit, policy.speed);
+    const signal =
+      policy?.signal ||
+      (control.type === "signal" ? (shows ? movementSignal(shows, c.turn || "straight") : "unknown") : null);
+    const advance =
+      !shows || directive
+        ? null
+        : ADVANCE_LIGHTS[shows]
+          ? { light: ADVANCE_LIGHTS[shows], protected: protectedLeft(shows, c.turn) }
+          : shows === "red" && advanceHolds(inter, c.edge, world.t)
+            ? { light: "held", protected: false }
+            : null;
+    const { crossTraffic, rb, approachSpeed } = crossingTraffic(
+      world,
+      control,
+      c,
+      junction,
+      bumperToLine,
+      visibleNpcs,
+      p,
+    );
+    const stopMem = world.egoStop;
+    const entered = bumperToLine < 0;
+    const stopCompleted = control.type === "stop" ? stopMem.controlId === control.id && stopMem.completed : null;
+    const priority = control.type === "stop" && control.all_way ? allWayPriority(world, control, visible) : null;
+    // at a stop sign, oncoming traffic matters once the stop is made and it is the car's turn;
+    // without a sign or signal, always
+    const turnNow = directive
+      ? entered || directive.direction === "go"
+      : control.type === "stop"
+        ? entered || (stopCompleted && !(priority?.arrived && !priority.go))
+        : control.type === "uncontrolled" || entered || signal === "green" || signal === "yellow" || policy?.allowsTurn;
+    // Amber gives way only to traffic already crossing; red reuses two-way-stop gap and sight checks.
+    const giveWay = policy?.yieldControl
+      ? giveWayAt(world, { ...c, control: policy.yieldControl }, frontS)
+      : (control.type === "uncontrolled" && control.rule !== "major") ||
+          (control.type === "stop" && !control.all_way && stopCompleted)
+        ? giveWayAt(world, { ...c, control }, frontS)
+        : null;
+    // (a left turn under an advance green is protected: oncoming traffic is held on its red; and
+    // inside the junction once the light has changed, the car clears it as soon as the traffic it can
+    // see allows, without waiting to see along the oncoming lanes)
+    const looks = !(control.type === "signal" && entered && signal !== "green" && directive?.direction !== "go");
+    const turning = leftTurn && turnNow && !advance?.protected;
+    // (how far it sees along the oncoming lanes, by weather, light and buildings: oncomingSight)
+    const blind = turning && looks ? oncomingSight(world, c, frontS, p) : null;
+    const oncoming = turning ? oncomingYield(world, c, frontS, looks, blind) : null;
+    const blindApproach =
+      approachSpeed ??
+      (blind?.speed != null
+        ? { speed_mps: blind.speed, s_route: blind.s_route, bumper_m: blind.s_route - frontS, for: "oncoming" }
+        : null);
+    // A junction without a sign that asks nothing of the car right now (it has the right of way,
+    // or nothing it gives way to is coming and it can see) does not hide a control further on:
+    // a signal just beyond it, say.
+    if (
+      control.type === "uncontrolled" &&
+      (!giveWay || giveWay.go) &&
+      !oncoming &&
+      !blindApproach &&
+      next &&
+      next.sRoute - frontS <= LOOK_AHEAD_CONTROL_M
+    )
+      continue;
+    const signed = control.type === "signal" && !directive ? firstHookResult(ROUTE_RED_BANS, world, c) : null;
+    const phaseContext = { control, replacement, policy, c, directive, signal, shows, bumperToLine, entered };
+    snap.intersection = {
+      id: control.id,
+      control: control.type,
+      signal,
+      group: control.group || null,
+      advance,
+      ...directive?.fields(phaseOverride ?? signal),
+      ...Object.assign({}, ...INTERSECTION_FIELDS_BEFORE_LINE.map((fields) => fields(world, inter, phaseContext))),
+      bumper_to_line_m: bumperToLine,
+      s_line_route: c.sRoute,
+      entered,
+      ...Object.assign({}, ...INTERSECTION_FIELDS_AFTER_ENTRY.map((fields) => fields(world, inter, phaseContext))),
+      turn: c.turn || "straight",
+      oncoming,
+      right_on_red:
+        control.type === "signal" &&
+        !directive &&
+        map.rightOnRed &&
+        !signed &&
+        !phaseBansRedTurns(inter) &&
+        c.turn === "right" &&
+        signal === "red" &&
+        bumperToLine > -CLEARING_M &&
+        inter
+          ? turnOnRed(world, c, inter, frontS, visible, advance?.light === "held")
+          : null,
+      ...signed,
+      ...Object.assign({}, ...INTERSECTION_FIELDS_AFTER_RIGHT.map((fields) => fields(world, inter, phaseContext))),
+      ...(control.type === "signal" &&
+      signal === "red" &&
+      !directive &&
+      inter &&
+      bumperToLine > -CLEARING_M &&
+      !phaseBansRedTurns(inter)
+        ? firstHookResult(SENSE_RED_TURN, world, c, () =>
+            turnOnRed(world, c, inter, frontS, visible, advance?.light === "held"),
+          )
+        : null),
+      stop_completed: stopCompleted,
+      all_way: control.type === "stop" ? !!control.all_way : null,
+      ...replacement?.fields,
+      rule: control.type === "uncontrolled" ? control.rule : null,
+      priority,
+      give_way: giveWay,
+      roundabout: rb ? { exit: snap.nav && snap.nav.next_turn === "roundabout" ? snap.nav.exit : null } : null,
+      cross_traffic_moving: crossTraffic,
+      seconds_to_green: c.secondsToGreen && !replacement && !policy && !directive ? c.secondsToGreen(world.t) : null,
+      // (a line the car cannot see past yet, which it comes up to at walking pace: blindApproachSpeed)
+      ...(blindApproach ? { blind_approach: blindApproach } : {}),
+    };
+    break;
+  }
+}
+
+function senseRoute(world, snap, executing, visible, visibleNpcs, seen, FRONT) {
+  const { ego, route } = world;
+  const { road } = snap;
+  const p = route.project(ego.x, ego.y);
+  if (!p || !Number.isFinite(p.heading)) throw new TypeError("Route projection needs a finite heading.");
+  const headingErr = wrap(ego.psi - p.heading);
+  snap.routeProj = { s: p.s, lateral: p.lateral, headingErr, distance: p.distance, point: p.point, index: p.index };
+  let clearPath = Math.min(world.visibility.range, route.length - p.s);
+  for (let d = 6; d <= Math.min(world.visibility.range, 60, route.length - p.s); d += 3) {
+    if (!world.visibility.canSee(ego, ...route.pointAt(p.s + d))) {
+      clearPath = d - 3;
+      break;
+    }
+  }
+  snap.visibility.clear_path_m = clearPath;
+  // At a blind corner retain a walking pace so the car can expose the sight line gradually.
+  snap.visibility.safe_speed_mps = visibilitySpeed(Math.max(12, clearPath), FRONT);
+  snap.onRoute = onRoute(p.distance, headingErr);
+  const remaining = route.remaining(p.s);
+  const turns = route.turnsAfter(p.s);
+  const dest = ego.toLocal(...route.endPoint());
+  snap.nav = {
+    next_turn: turns.length ? turns[0].dir : "none",
+    exit: turns.length && turns[0].exit ? turns[0].exit : null,
+    turn_in_m: turns.length ? turns[0].at_m - p.s : remaining,
+    turn_street: turns.length ? turns[0].street : "",
+    remaining_m: remaining,
+    destination: { right: dest.right, ahead: dest.ahead },
+    arrived: remaining < 3.5,
+  };
+  // a U-turn next (at a dead end), still ahead: how far ahead the car stops to turn round, until
+  // it starts
+  if (turns.length && turns[0].dir === "uturn" && turns[0].at_m > p.s && !world.turnaround)
+    snap.nav.turn_round_in_m = turnaroundStopS(route, turns[0]) - p.s;
+  const frontS = p.s + FRONT;
+  senseRouteControls(world, snap, p, frontS, visible, visibleNpcs);
+  const cw = crosswalkConflict(route.pts, route.cum, frontS - 3, frontS + PED_LOOK_M, {
+    list: world.crowd.list.filter((p) => seen.has(p)),
+  });
+  if (cw)
+    snap.pedestrian = {
+      id: cw.ped.id,
+      bumper_to_crosswalk_m: cw.s - frontS,
+      s_route: cw.s,
+      to_path_m: cw.toPath,
+      speed: cw.ped.v,
+      mid_block: !!cw.ped.crossing?.jaywalk,
+    };
+  // (what a registered feature puts in the road, geese or a closed road's barricades, is never followed
+  // or passed: sim/features/index.js)
+  const vehicles = visible.filter((o) => o.kind !== "pedestrian" && isTrafficObstacle(o));
+  for (const sense of SENSE.beforeLaneState) sense(world, snap, { p, route });
+  const lane = (snap.lane = laneState(route, p, executing?.law));
+  snap.right_hook = rightHook(world, p, frontS, lane);
+  for (const sense of SENSE.afterRightHook) sense(world, snap, { p, frontS, lane, visible, executing });
+  for (const sense of SENSE.buses) sense(world, snap, { frontS, visible });
+  for (const sense of SENSE.afterPedestrians) sense(world, snap, { frontS });
+  snap.crosswalk_stop = crosswalkHold(world, frontS, visibleNpcs);
+  for (const sense of SENSE.afterCrosswalk) sense(world, snap, { route, frontS, visible, visibleNpcs, vehicles });
+  snap.junction_box = junctionBox(world, route, frontS, vehicles, snap.intersection);
+  for (const sense of SENSE.beforeWorkZone) sense(world, snap, { p, frontS, lane, road });
+  for (const sense of SENSE.beforeParking) sense(world, snap, { p, frontS, road, lane });
+  for (const sense of SENSE.parking) sense(world, snap, { p, frontS, lane, executing });
+  for (const sense of SENSE.afterParking) sense(world, snap, { p, frontS, lane, road, executing });
+
+  for (const sense of SENSE.beforeRunner) sense(world, snap, { p, frontS, lane, road, executing, stopSpeedFor });
+  const senseCtx = { p, frontS, lane, road, route, visible };
+  for (const sense of SENSE.driveways) sense(world, snap, senseCtx);
+  for (const sense of SENSE.streetHazards) sense(world, snap, senseCtx);
+  for (const sense of SENSE.late) sense(world, snap, senseCtx);
+  for (const sense of SENSE.junctions) sense(world, snap, senseCtx);
+  // Turns on red use the outside lane for their direction and wait for crossing pedestrians.
+  // Once moving past the line the car has committed and carries on.
+  const extraTurn = extraRedTurn(snap.intersection);
+  extraTurn?.observe(world);
+  const rtor = extraTurn?.move || snap.intersection?.right_on_red;
+  if (rtor && !rtor.wait_for && (lane.index !== (extraTurn?.lane ?? lane.lanes - 1) || lane.shift))
+    rtor.wait_for = { kind: "lane" };
+  if (
+    rtor &&
+    snap.pedestrian &&
+    !rtor.wait_for &&
+    snap.pedestrian.s_route < snap.intersection.s_line_route + RTOR_PAST_M
+  )
+    rtor.wait_for = { kind: "pedestrian", id: snap.pedestrian.id };
+  if (rtor) {
+    rtor.clear = !rtor.wait_for;
+    rtor.go = rtor.stop_completed && (rtor.clear || (rtor.entered && ego.v > 1.5));
+  }
+  // Ahead means in front of the bumper: a cyclist alongside is passed or waited for, not followed.
+  // Oncoming traffic that is passing is not a follow target; a stopped car facing us still is.
+  // During a lane change the lane being left still counts while the car overlaps it, for vehicles
+  // the car reaches before its planned path has cleared that lane.
+  // (follow along the way the car will go round an obstruction)
+  const detour =
+    primaryDetour(snap) ||
+    laneControlDetour(snap) ||
+    featurePassingDetour(snap) ||
+    featureOptionalDetour(snap) ||
+    featureDetour(snap) ||
+    null;
+  const frame = (s) => route.frameMove(p.s, s) - detourAt(detour, s);
+  snap.following = followingInLane(ego, route, p, lane, vehicles, frame, snap);
+  const behind = corridorQuery(route, p.s - 14, p.s - 1, 1.7, visibleNpcs, p.index, lane.center, frame);
+  if (behind.length) {
+    const b = behind[behind.length - 1];
+    const bs = b.vehicle.spec || CAR;
+    snap.rear_follower = {
+      id: b.vehicle.id,
+      gap_m: p.s - b.s - (bs.length - bs.rearOverhang) - ego.spec.rearOverhang,
+      closing_mps: b.vehicle.v - ego.v,
+    };
+  }
+  for (const sense of SENSE.following) sense(world, snap, { visibleNpcs, s: p.s });
+}
+
+function senseSurroundings(snap, ego, visible, visibleNpcs) {
+  for (const n of visibleNpcs) {
+    const d = Math.hypot(n.x - ego.x, n.y - ego.y);
+    if (d > TRAFFIC_RADIUS_M) continue;
+    const local = ego.toLocal(n.x, n.y);
+    const rel = wrap(n.psi - ego.psi);
+    const absRel = Math.abs(rel);
+    const heading =
+      absRel < Math.PI / 6
+        ? "same"
+        : absRel > (Math.PI * 5) / 6
+          ? "oncoming"
+          : rel > 0
+            ? "crossing_right_to_left"
+            : "crossing_left_to_right";
+    snap.traffic.push({
+      id: n.id,
+      kind: n.kind === "bike" ? "cyclist" : "car",
+      right: local.right,
+      ahead: local.ahead,
+      speed: n.v,
+      heading,
+      moving: Math.abs(n.v) > 0.5,
+      dist: d,
+      vehicle: n,
+    });
+  }
+  for (const o of visible) {
+    if (!o.parked && o.kind !== "door" && !o.parking && !o.pull) continue;
+    const local = ego.toLocal(o.x, o.y);
+    if (local.ahead < -5 || local.ahead > 40 || Math.abs(local.right) > 8) continue;
+    snap.roadside.push({
+      id: o.id,
+      kind:
+        o.kind === "door"
+          ? "open door"
+          : o.parking
+            ? "parking"
+            : o.pull
+              ? "pulling out"
+              : featureObstacle(o)?.label || firstHookResult(STANDING_VEHICLE_LABELS, o) || "parked car",
+      right: local.right,
+      ahead: local.ahead,
+      signal: o.signal || null,
+    });
+  }
+  snap.roadside.sort((a, b) => a.ahead - b.ahead);
+  snap.roadside = snap.roadside.slice(0, 6);
+  snap.traffic.sort((a, b) => a.dist - b.dist);
+  snap.traffic = snap.traffic.slice(0, 8);
+}
+
+// Enable validation when diagnosing a snapshot producer or testing a new map.
+export function buildSnapshot(world, executing = null, { validate = false } = {}) {
+  if (!world?.ego?.spec) throw new TypeError("Snapshot needs a World with a driven car.");
+  const { ego, route } = world;
+  if (!Number.isFinite(ego.psi)) throw new TypeError("Snapshot needs a finite ego heading.");
+  const FRONT = ego.spec.length - ego.spec.rearOverhang;
+  const visible = world.visibleObstaclesNear(ego.x, ego.y, TRAFFIC_RADIUS_M);
+  const seen = new Set(visible);
+  const visibleNpcs = world.npcs.filter((n) => seen.has(n));
+  const road = world._road || world.roadInfo();
+  const snap = {
+    t: world.t,
+    tick: world.tick,
+    ego: { x: ego.x, y: ego.y, psi: ego.psi, v: ego.v, front_m: FRONT },
+    road,
+    route,
+    routeProj: null,
+    onRoute: false,
+    nav: null,
+    intersection: null,
+    control_line_m: null,
+    following: null,
+    pedestrian: null,
+    right_hook: null,
+    crosswalk_stop: null,
+    junction_box: null,
+    speed_zone: null,
+    ...FEATURE_SNAPSHOT_FIELDS,
+    rear_follower: null,
+    traffic: [],
+    current_path_hazard: null,
+    lane: null,
+    stuck: world.stuckFor > 6 ? { for_s: world.stuckFor } : null,
+    limit: road.limit || 11.2,
+    observed: visible,
+    visibility: {
+      range_m: world.visibility.range,
+      safe_speed_mps: visibilitySpeed(world.visibility.range, FRONT),
+      building_occlusion: true,
+    },
+    roadside: [],
+  };
+  if (route) senseRoute(world, snap, executing, visible, visibleNpcs, seen, FRONT);
+  senseSurroundings(snap, ego, visible, visibleNpcs);
+  if (executing?.hazard) snap.current_path_hazard = executing.hazard;
+  snap.speed_zone = speedZone(world, snap, FRONT);
+  for (const limit of LIMIT.beforeWorkZone) limit(snap);
+  for (const limit of LIMIT.beforeParking) limit(snap);
+  for (const limit of LIMIT.passing) limit(snap);
+  for (const sense of SENSE.afterCalming) sense(world, snap);
+  for (const limit of LIMIT.beforeRunner) limit(snap);
+  for (const limit of LIMIT.driveways) limit(snap);
+  for (const limit of LIMIT.streetHazards) limit(snap);
+  for (const limit of LIMIT.beforeBlindSpots) limit(snap);
+  // (and coming up beside cars parked at the kerb that hide the sidewalk: sim/features/hidden-hazards.js)
+  for (const sense of SENSE.blindSpots) sense(world, snap);
+  snap.turnaround = turnaroundState(world, snap, executing);
+  // (parking at the destination, or pulling out of the space the car is parked in:
+  // sim/features/destination-parking.js)
+  for (const sense of SENSE.destination) sense(world, snap, { executing });
+  // (and what a registered feature caps once the turnaround and the parking are known: black ice, say)
+  for (const limit of LIMIT.parking) limit(snap);
+  for (const sense of SENSE.beforeTarget) sense(world, snap);
+  snap.target = desiredSpeed(snap);
+  if (snap.lane) laneOptions(snap, world);
+  for (const finish of FINISH_LANES) finish(snap);
+  for (const sense of SENSE.end) sense(world, snap);
+  if (validate) {
+    const issues = snapshotIssues(snap);
+    if (issues.length) throw new TypeError(issues.join("\n"));
+  }
+  return snap;
+}
+
+// The school or playground zone in effect that the car is in (the world's road info says so), or the
+// next one along its route whose start its front is within ZONE_LOOK_M of (sim/speed-zones.js):
+// where it starts (from the front) and ends (from the car), stretches in effect that meet counting
+// as one.
+const ZONE_LOOK_M = 80;
+function speedZone(world, snap, FRONT) {
+  const { road, route, routeProj: p } = snap;
+  const marks =
+    route && p && route.zonesAhead
+      ? route.zonesAhead(p.s, ZONE_LOOK_M + FRONT).filter((m) => inEffect(m.zone.kind, world.clock))
+      : [];
+  // (a school zone before a playground one starting at the same place, as where they overlap)
+  const rank = (m) => (m.zone.kind === "school" ? 0 : 1);
+  marks.sort((a, b) => (Math.abs(a.from - b.from) < 1 ? rank(a) - rank(b) : a.from - b.from));
+  const endOf = (i) => {
+    let to = marks[i].to;
+    for (let k = i + 1; k < marks.length && marks[k].from <= to + 1; k++) to = Math.max(to, marks[k].to);
+    return to;
+  };
+  if (road.zone) {
+    const i = marks.findIndex((m) => m.from <= p.s + 1);
+    return {
+      id: road.zone.id,
+      kind: road.zone.kind,
+      name: road.zone.name,
+      limit_mps: road.limit,
+      in_zone: true,
+      starts_in_m: 0,
+      ends_in_m: i >= 0 ? Math.max(0, endOf(i) - p.s) : null,
+    };
+  }
+  const i = marks.findIndex((m) => m.from > p.s - 1);
+  if (i < 0) return null;
+  const m = marks[i],
+    limit = Math.min(ZONE_LIMIT_MPS, road.limit);
+  return {
+    id: m.zone.id,
+    kind: m.zone.kind,
+    name: m.zone.name,
+    limit_mps: limit,
+    in_zone: false,
+    starts_in_m: m.from - (p.s + FRONT),
+    ends_in_m: endOf(i) - p.s,
+  };
+}
+
+// A three-point turn where the route makes a U-turn (sim/turnaround.js): the one under way, or one
+// on offer once the U-turn is just ahead and the car is slow. One that gave up is not offered again.
+function turnaroundState(world, snap, executing) {
+  const t = world.turnaround;
+  if (t)
+    return t.phase === "stuck"
+      ? null
+      : { phase: t.phase, legs: t.legs, executing: executing?.law === t, idle_s: t.idle || 0 };
+  const nav = snap.nav;
+  if (
+    nav?.next_turn !== "uturn" ||
+    nav.turn_in_m > TURN_ROUND_START_M ||
+    nav.turn_in_m < 0.5 ||
+    Math.abs(world.ego.v) > TURN_ROUND_OFFER_MPS
+  )
+    return null;
+  return { phase: "start", legs: 0, executing: false };
+}
+
+// The car's lane relative to the route's lane. `delta` counts lanes right of it (negative: left),
+// `center` is that lane's centre in metres right of the route and `lateral` the car's offset from the
+// centre it is tracking (which moves during a lane change). A lane change in progress keeps its plan;
+// otherwise, or when the planned lane has ended, the car is in the lane nearest to it. A law names
+// its lanes by index within a straight run of the same lanes (`chain`), which holds where the route
+// moves to another lane; a law from before a turn names them by lanes from the route's lane.
+// `route_ahead` marks a route's lane that the route itself moves to only further on, for a turn.
+function laneState(route, p, law) {
+  const here = route.laneAt(p.s);
+  const spanOf = (d) => (d === 0 ? { offset: here.center, until: route.length } : route.laneSpan(p.s, d));
+  // (a law from before lane indexes counted from the lane the route line is in)
+  const toDelta = (idx, rel) =>
+    !Number.isInteger(idx)
+      ? Number.isInteger(rel)
+        ? here.lineIdx + rel - here.idx
+        : null
+      : law.chain === here.chain
+        ? idx - here.idx
+        : Number.isInteger(rel)
+          ? rel
+          : null;
+  const planned = law && (law.kind === "lane" || law.kind === "hard_brake") ? toDelta(law.laneIdx, law.lane) : null;
+  let delta = planned !== null && spanOf(planned) ? planned : null;
+  if (delta === null) {
+    delta = 0;
+    for (let d = -here.idx; d < here.lanes - here.idx; d++) {
+      const span = spanOf(d);
+      if (span && Math.abs(p.lateral - span.offset) < Math.abs(p.lateral - spanOf(delta).offset)) delta = d;
+    }
+  }
+  const span = spanOf(delta);
+  // (a change ends once the car is across, even short of its end: one that stopped there would
+  // otherwise never end, and never offer the next lane over)
+  const shifting =
+    delta === planned &&
+    law.shift &&
+    p.s < law.shift.start + law.shift.len - 0.5 &&
+    Math.abs(laneCenterAt(law, p.s, route) - span.offset) > SHIFT_DONE_M;
+  const fromDelta = shifting ? toDelta(law.fromIdx, law.fromLane) : null;
+  const from = fromDelta !== null ? spanOf(fromDelta) : null;
+  const centerNow = shifting ? laneCenterAt(law, p.s, route) : span.offset;
+  return {
+    lanes: here.lanes,
+    index: here.idx + delta,
+    route_index: here.idx,
+    route_center: here.center,
+    route_ahead: here.ahead,
+    chain: here.chain,
+    delta,
+    center: span.offset,
+    until_s: delta ? span.until : null,
+    lateral: p.lateral - centerNow,
+    shift: shifting ? law.shift : null,
+    from_delta: fromDelta,
+    from_center: shifting ? (from ? from.offset : law.shift.from - route.frameMove(law.shift.start, p.s)) : null,
+    sides: {},
+  };
+}
+
+// Where the car's route first comes within half the two widths plus 0.5 m of the line of a vehicle at
+// (x, y) heading `psi` in `lane` of an oncoming street (taken over to its innermost lane: the car must
+// cross that one first), from its front or the line on, or null if it does not.
+function pathHit(world, c, frontS, x, y, psi, spec, lane) {
+  const { ego, route } = world;
+  const reach = (ego.spec.width + spec.width) / 2 + 0.5;
+  const ux = Math.cos(psi),
+    uy = Math.sin(psi);
+  // its lane's offset from the innermost lane of its street (lane 0 is leftmost), to its left
+  const inner = lane ? Math.max(0, lane.offset - lane.edgeRef.lane_offsets[0]) : 0;
+  const ox = x - uy * inner,
+    oy = y + ux * inner;
+  for (let s = Math.max(c.sRoute, frontS) - 2; s <= c.sJunction + JUNCTION_BOX_M; s += 0.5) {
+    const [px, py] = route.pointAt(s);
+    const ax = px - ox,
+      ay = py - oy;
+    if (ax * ux + ay * uy > -spec.length && Math.abs(ax * uy - ay * ux) < reach) return s;
+  }
+  return null;
+}
+
+// Hidden traffic: the first oncoming lane the car cannot see far enough along (see oncomingYield), or
+// null: the lane, how far along it the car sees (`sight_m`, from the junction), the vehicle that hides
+// the rest (`hidden_by`), and the first point it cannot see (`at`, heading along the lane: `heading`).
+// Oncoming lanes are those of the streets into the junction heading within 60 deg of straight at the
+// car's approach.
+function oncomingView(world, c, need, sight) {
+  const { ego } = world;
+  let worst = null;
+  for (const { e, lane } of oncomingLanes(world, c)) {
+    const far = JUNCTION_BOX_M / 2 + (e.limit || 13.9) * weather.speed * need;
+    const seen = sight.laneSight(world, ego, lane, JUNCTION_BOX_M / 2, far);
+    if (!seen || (worst && worst.sight_m <= seen.sight_m)) continue;
+    const L = lane.cum[lane.cum.length - 1];
+    worst = { ...seen, lane, heading: headingAt(lane.pts, lane.cum, Math.max(0, L - seen.back)) };
+  }
+  return worst;
+}
+
+// The lanes of the streets into the junction at control `c` heading within 60 deg of straight at the
+// car's approach, with their edges: the oncoming lanes a left turn crosses.
+function oncomingLanes(world, c) {
+  const { route, map } = world;
+  const node = map.edges.get(c.edge)?.to,
+    facing = route.headingAt(c.sRoute) + Math.PI,
+    out = [];
+  for (const id of map.inn.get(node) || []) {
+    const e = map.edges.get(id);
+    if (id === c.edge || Math.abs(wrap(map.headingIn(id) - facing)) > ONCOMING_CONE) continue;
+    for (let idx = 0; idx < e.lanes; idx++) {
+      const lane = map.lane(id, idx);
+      if (lane) out.push({ e, lane });
+    }
+  }
+  return out;
+}
+
+// The point `back` metres back along `lane` from its end at the junction (straight on beyond its start).
+function alongLane(lane, back) {
+  const L = lane.cum[lane.cum.length - 1];
+  if (back <= L) return pointAt(lane.pts, lane.cum, L - back);
+  const h = headingAt(lane.pts, lane.cum, 0),
+    [x, y] = lane.pts[0];
+  return [x - Math.cos(h) * (back - L), y - Math.sin(h) * (back - L)];
+}
+
+// Turning left across oncoming traffic, the car must see along each oncoming lane as far as a vehicle
+// it would wait for can be: one at that street's speed (its limit, slowed for the weather) due at the
+// junction before the car, setting off from its wait point at walking pace, would clear the turn (the
+// time `oncomingYield` holds a vehicle it sees to). That look point on each lane is the left turn's
+// `ringLookPoint`, no further from where the car looks from than it ever sees (80 m in clear daylight),
+// so only fog, rain, snow, darkness or a building can hide it. As at a roundabout the car cannot see
+// round: within stopping distance of the wait point (its stopping distance at an easy rate, and a
+// second to react), and short of the stop zone before it, a lane it cannot see along, now or from
+// where that zone starts, is not an empty one: it slows as for a vehicle coming (`hold`); and if the lane is still
+// hidden where the stop zone starts it creeps up to the wait point (`speed`, `blindApproachSpeed`). At
+// the wait point it has seen what it can, and turns once nothing it can see is coming. In 28 m of fog no
+// gap in 11 m/s traffic can be checked; what that leaves is the risk a driver who could see would take.
+// Null when there is no oncoming lane, or the car has passed the wait point; else { s_route (where its
+// front bumper waits), path_s, need_s, hold, speed, lane, sight_m (how far along that lane it sees,
+// from the junction, when it holds) }.
+function oncomingSight(world, c, frontS, projection) {
+  const { ego } = world;
+  const lanes = oncomingLanes(world, c);
+  let path = null;
+  for (const { lane } of lanes) {
+    const L = lane.cum[lane.cum.length - 1],
+      [x, y] = lane.pts[lane.pts.length - 1];
+    const hit = pathHit(world, c, c.sRoute, x, y, headingAt(lane.pts, lane.cum, L), CAR, lane);
+    if (hit !== null && (path === null || hit < path)) path = hit;
+  }
+  if (path === null) return null;
+  const waitS = path - ONCOMING_STOP_M,
+    bumperToWait = waitS - frontS;
+  if (bumperToWait < 0) return null;
+  const need =
+    clearTime(PEEK_MPS, c.sJunction + CLEAR_PAST_M + ego.spec.length - waitS, TURN_MPS, world, waitS) + GAP_MARGIN_S;
+  const from = poseAt(world, waitS - STOP_ZONE_M, projection);
+  const looks = lanes.map(({ e, lane }) => {
+    let back = JUNCTION_BOX_M / 2 + (e.limit || 13.9) * weather.speed * need;
+    const reach = (b) => {
+      const [x, y] = alongLane(lane, b);
+      return Math.hypot(x - from.x, y - from.y) <= DAYLIGHT_RANGE_M - 1;
+    };
+    // (no further than it ever sees from where the stop zone starts, nor from nearer)
+    if (!reach(back)) {
+      let near = JUNCTION_BOX_M / 2;
+      for (let k = 0; k < 16; k++) {
+        const mid = (near + back) / 2;
+        if (reach(mid)) near = mid;
+        else back = mid;
+      }
+      back = near;
+    }
+    return { lane, back, at: alongLane(lane, back) };
+  });
+  const points = looks.map(({ at }) => at);
+  const v = Math.max(0, ego.v);
+  const hold =
+    bumperToWait >= STOP_ZONE_M &&
+    bumperToWait - 0.5 <= (v * v) / (2 * comfort().decel) + v * SIGHT_REACTION_S &&
+    !seesAll(world, ego, points) &&
+    !seesAll(world, from, points);
+  const speed = blindApproachSpeed(world, points, waitS, bumperToWait, projection);
+  if (!hold && speed === null) return null;
+  // (when it holds: the lane it sees least of, and how far along it, from the junction)
+  let lane = null,
+    sight = Infinity;
+  if (hold)
+    for (const look of looks) {
+      if (world.visibility.canSee(ego, ...look.at)) continue;
+      let near = 0,
+        far = look.back;
+      for (let k = 0; k < 12; k++) {
+        const mid = (near + far) / 2;
+        if (world.visibility.canSee(ego, ...alongLane(look.lane, mid))) near = mid;
+        else far = mid;
+      }
+      if (near < sight) [lane, sight] = [look.lane, near];
+    }
+  return { s_route: waitS, path_s: path, need_s: need, hold, speed, lane, sight_m: hold ? sight : null };
+}
+
+// Turning left at a signal: the oncoming vehicle the car must wait for, or null when there is none
+// or the car can no longer stop short of oncoming traffic's path (it has committed and clears the
+// junction). Past the wait point but short of the path it still waits. `yield_s_route` is where
+// the front bumper stops, ONCOMING_STOP_M before the first point where the car's path comes within
+// half the two widths plus 0.5 m of the line of the innermost oncoming lane, measured from a
+// conflicting vehicle's line of travel (so a car in a far lane is waited for short of the near
+// lane too). Only vehicles the car can see count; with hidden traffic (a registered feature's
+// trafficSight), what it cannot see along an oncoming lane holds it too (`id` null, `view`).
+function oncomingYield(world, c, frontS, look = true, blind = null) {
+  const { ego, route } = world;
+  const centre = route.pointAt(c.sJunction);
+  const toClear = c.sJunction + CLEAR_PAST_M + ego.spec.length - frontS;
+  if (toClear <= 0) return null;
+  const need =
+    clearTime(ego.v, toClear, TURN_MPS, world, frontS) + (ego.v > 1.5 && frontS > c.sRoute ? GAP_KEEP_S : GAP_MARGIN_S);
+  const facing = route.headingAt(c.sRoute) + Math.PI,
+    down = route.headingAt(Math.min(route.length, c.sJunction + 15)) + Math.PI;
+  let best = null;
+  for (const n of world.npcs) {
+    // (moving, or pulling away from its own line on the green)
+    const dx = centre[0] - n.x,
+      dy = centre[1] - n.y,
+      d = Math.hypot(dx, dy);
+    if (d > ONCOMING_LOOK_M) continue;
+    // A left indicator means a left turn only from the leftmost lane near the junction: further
+    // out, or from another lane, it is a lane change and the vehicle may well come straight on. A
+    // car pulling out from the curb signals the pull-out, not a turn.
+    const lane = world.map.nearestLane(n.x, n.y, n.psi, 6)?.lane;
+    // A visible queue on its green can start as soon as the vehicle hiding it
+    // clears. Waiting for its first acceleration sample loses the gap on a slow turn.
+    const ctl = lane?.edgeRef.control;
+    const starting =
+      !!trafficSight(world) &&
+      n.v < 1 &&
+      n.a >= -0.5 &&
+      ctl?.type === "signal" &&
+      ctl.id === c.control.id &&
+      !alternateSignal(world, ctl.id) &&
+      !specialSignalPhase(world.map.intersections.get(ctl.id), world) &&
+      controlDirection(world, n, lane.edge) !== "stop" &&
+      movementSignal(approachPhase(world.map.intersections.get(ctl.id), lane.edge, world.t), "straight") === "green";
+    if (n.v < 1 && !(n.v > 0.05 && n.a > 0.3) && !starting) continue;
+    const crossingTurn = world.map.drivingSide === "left" ? "right" : "left";
+    const crossingLane = crossingTurn === "left" ? 0 : (lane?.edgeRef.lanes || 1) - 1;
+    if (n.signal === crossingTurn && !n.pull && d < LEFT_SIGNAL_M && lane && lane.idx === crossingLane) continue;
+    const rel = Math.abs(wrap(n.psi - facing));
+    const closing = (dx * Math.cos(n.psi) + dy * Math.sin(n.psi)) / Math.max(d, 1e-6);
+    const inBox = d < JUNCTION_BOX_M;
+    if (!(rel < ONCOMING_CONE && (closing > 0.3 || inBox)) && !(inBox && rel < (Math.PI * 7) / 12 && closing > -0.5))
+      continue;
+    if (Math.abs(wrap(n.psi - down)) < rel) continue;
+    // brake lights: a vehicle that will stop well short of the junction is not coming through
+    if (!inBox && n.a < -0.5 && (n.v * n.v) / (-2 * n.a) < d - JUNCTION_BOX_M) continue;
+    const eta = inBox ? 0 : etaOf(world, n, d - JUNCTION_BOX_M / 2, starting);
+    if (eta >= need || !world.sees(ego, n)) continue;
+    const hit = pathHit(world, c, frontS, n.x, n.y, n.psi, n.spec || CAR, lane);
+    if (hit === null) continue;
+    const at = hit - ONCOMING_STOP_M;
+    if (!best || at < best.yield_s_route)
+      best = { id: n.id, eta_s: eta, need_s: need, yield_s_route: at, bumper_to_yield_m: at - frontS };
+  }
+  // Hidden traffic (a registered feature's trafficSight, sim/hidden-traffic.js): along each oncoming
+  // lane, as far as traffic at its street's limit covers in that time, a vehicle's body (one waiting to turn left
+  // opposite, say) may hide what is coming. Until the car can see that far, it waits short of that
+  // lane's path, as it would for a vehicle there, but ONCOMING_STOP_M short of the near edge
+  // of the street it crosses (so that a vehicle waiting to turn left opposite has room to turn in front of it), or, past
+  // that, where it can stop braking gently.
+  const sight = look ? trafficSight(world) : null;
+  const view = sight ? oncomingView(world, c, need, sight) : null;
+  if (view) {
+    const hit = pathHit(world, c, frontS, view.at[0], view.at[1], view.heading, CAR, view.lane);
+    if (hit !== null) {
+      const edge = c.sJunction - world.map.crossingHalfWidth(c.edge) - ONCOMING_STOP_M,
+        soonest = frontS + (ego.v * ego.v) / (2 * comfort().decel);
+      const at = Math.min(hit - ONCOMING_STOP_M, Math.max(edge, soonest)),
+        hidden = { hidden_by: view.hidden_by, sight_m: view.sight_m, lane: view.lane.idx };
+      if (!best || at < best.yield_s_route)
+        best = {
+          id: null,
+          eta_s: null,
+          need_s: need,
+          yield_s_route: at,
+          bumper_to_yield_m: at - frontS,
+          view: hidden,
+          path_s: hit,
+        };
+      else best.view = hidden;
+    }
+  }
+  // Fog, rain, snow, darkness or a building (oncomingSight): a lane it cannot see far enough along
+  // holds it at the wait point, as a vehicle coming would, until it is in the stop zone before it.
+  if (blind?.hold && (!best || blind.s_route < best.yield_s_route))
+    best = {
+      id: null,
+      eta_s: null,
+      need_s: blind.need_s,
+      yield_s_route: blind.s_route,
+      bumper_to_yield_m: blind.s_route - frontS,
+      view: { hidden_by: null, sight_m: blind.sight_m, lane: blind.lane.idx },
+      path_s: blind.path_s,
+    };
+  // too late to stop short of its path (not just of the wait point): carry on through
+  if (
+    !best ||
+    (best.path_s !== undefined ? best.path_s - frontS : best.bumper_to_yield_m + ONCOMING_STOP_M) <
+      (ego.v * ego.v) / (2 * Math.min(4, comfort().hardDecel)) + 0.3
+  )
+    return null;
+  return best;
+}
+
+// Turning right (see HOOK_TURN_M): the cyclist the car must wait for, or null when there is none or
+// the car can no longer stop short of the cyclist's line of travel (it has committed and carries
+// on). `yield_s_route` is where its front bumper stops.
+function rightHook(world, p, frontS, lane) {
+  const { ego, route } = world;
+  const turn = route.turns.find((t) => t.at_m > frontS - JUNCTION_BOX_M);
+  const hookTurn = route.map.drivingSide === "left" ? "left" : "right";
+  if (turn?.dir !== hookTurn || turn.at_m - frontS > HOOK_TURN_M) return null;
+  const inward = route.headingAt(Math.max(0, turn.at_m - 15));
+  const toClear = (hit) => hit - frontS + ego.spec.length;
+  let best = null;
+  for (const n of world.npcs) {
+    if (n.kind !== "bike" || (n.v < 0.5 && !(n.v > 0.05 && n.a > 0.3))) continue;
+    if (Math.abs(wrap(n.psi - inward)) > HOOK_CONE || Math.hypot(n.x - ego.x, n.y - ego.y) > HOOK_BEHIND_M + 20)
+      continue;
+    const q = route.project(n.x, n.y, p.index),
+      spec = n.spec || CAR;
+    if (!q || q.s < p.s - ego.spec.rearOverhang - HOOK_BEHIND_M || q.s > turn.at_m) continue;
+    // clear of the car's lane line on its right: beside it, not behind it
+    const reach = (ego.spec.width + spec.width) / 2 + 0.5;
+    const sideSign = route.map.drivingSide === "left" ? -1 : 1;
+    const side = sideSign * (q.lateral + route.frameMove(p.s, q.s) - lane.center);
+    if (side < reach - 0.4 || side > HOOK_SIDE_M || !world.visibility.sees(ego, n)) continue;
+    const ux = Math.cos(n.psi),
+      uy = Math.sin(n.psi);
+    let hit = null;
+    for (let s = Math.max(p.s, frontS - 2); s <= turn.at_m + JUNCTION_BOX_M; s += 0.5) {
+      const [px, py] = route.pointAt(s),
+        ax = px - n.x,
+        ay = py - n.y;
+      if (ax * ux + ay * uy > -spec.rearOverhang && Math.abs(ax * uy - ay * ux) < reach) {
+        hit = s;
+        break;
+      }
+    }
+    if (hit === null) continue;
+    const [hx, hy] = route.pointAt(hit);
+    const eta = etaOf(world, n, (hx - n.x) * ux + (hy - n.y) * uy - (spec.length - spec.rearOverhang));
+    const need =
+      clearTime(ego.v, Math.max(0, toClear(hit) + 2 * reach)) +
+      (ego.v > 1.5 && frontS > hit - 3 ? GAP_KEEP_S : GAP_MARGIN_S);
+    if (eta >= need) continue;
+    const at = hit - HOOK_STOP_M;
+    if (!best || at < best.yield_s_route)
+      best = { id: n.id, eta_s: eta, need_s: need, yield_s_route: at, bumper_to_yield_m: at - frontS };
+  }
+  // too late to stop short of its line: carry on through
+  if (!best || best.bumper_to_yield_m + HOOK_STOP_M < (ego.v * ego.v) / (2 * Math.min(4, comfort().hardDecel)) + 0.3)
+    return null;
+  return best;
+}
+
+// A vehicle the car must not pass, stopped at a marked crosswalk ahead on its route, in another lane
+// going its way (sim/crosswalk.js, BC MVA s. 179(3)): the car stops with its front HOLD_M short of
+// the crosswalk's centre, and looks. Not when it could not have stopped there braking at OWED_DECEL
+// once it saw the vehicle stopped, nor once it has stood still there for LOOK_S. The nearest
+// crosswalk with one.
+function crosswalkHold(world, frontS, visibleNpcs) {
+  world.crosswalkYields ||= new Map();
+  for (const { cw, s } of crosswalksAlong(world.route, world.crowd)) {
+    if (s - frontS < -1) continue;
+    if (s - frontS > LOOK_AHEAD_CONTROL_M) break;
+    if (looked(world, cw)) continue;
+    for (const n of stoppedAt(world, cw, world.ego, visibleNpcs)) {
+      const key = `${cw.id}:${n.id}`;
+      if (!world.crosswalkYields.has(key)) {
+        if (world.crosswalkYields.size > 40) world.crosswalkYields.delete(world.crosswalkYields.keys().next().value);
+        world.crosswalkYields.set(key, canStopShort(world.ego.v, s - frontS));
+      }
+      if (!world.crosswalkYields.get(key)) continue;
+      return {
+        id: n.id,
+        kind: firstHookResult(CROSSWALK_VEHICLE, n) || firstHookResult(VEHICLE_LABELS, n) || "car",
+        crosswalk: cw.id,
+        stop_s_route: s - HOLD_M,
+        bumper_to_stop_m: s - HOLD_M - frontS,
+        bumper_to_crosswalk_m: s - frontS,
+        stopped: Math.abs(n.v) < 0.3,
+      };
+    }
+  }
+  return null;
+}
+
+// The signal the car's route takes it through next, within 60 m, when traffic it can see past the
+// junction, going its way, stopped or slower than 3 m/s, leaves no room for all of the car beyond it
+// (sim/junction-box.js, Québec's Highway Safety Code): it waits at the line (`stop_s_route`, aimed
+// BOX_SHORT_M short of it, as a slow stop runs on a little), even on a green, until there is room. Its front barely over the line still waits there, and so does a car
+// a little further over, barely moving and short of the street across; further in, it has entered
+// the junction and drives on. `room_m`: how far past the box the vehicle's rear is, against
+// `need_m`, the car's length, the gap it stops behind a car and 1 m. Or null.
+const BOX_SHORT_M = 1;
+function junctionBox(world, route, frontS, vehicles, inter) {
+  const ego = world.ego,
+    box = routeBoxAhead(world.map, route, frontS, ego.v);
+  if (!box?.waits) return null;
+  const node = world.map.nodes.get(world.map.edges.get(box.c.edge).to);
+  const b = boxBlocker(
+    route.pts,
+    route.cum,
+    box.line,
+    box.far,
+    ego.spec,
+    vehicles,
+    ego,
+    node ? [node.x, node.y] : null,
+  );
+  if (!b) return null;
+  const signal = inter && inter.id === box.c.control.id ? inter.signal : null;
+  return {
+    id: box.c.control.id,
+    signal,
+    s_line_route: box.line,
+    stop_s_route: box.line - BOX_SHORT_M,
+    bumper_to_stop_m: box.toLine - BOX_SHORT_M,
+    box_m: box.far - box.line,
+    blocker: { id: b.vehicle.id, speed: b.vehicle.v },
+    room_m: b.rear_m,
+    need_m: ego.spec.length + BOX_ROOM_M,
+  };
+}
+
+// At an all-way stop (sim/all-way.js), the car's place in the queue as far as it can see: whether it
+// has stopped at the line and joined it (`arrived`), whether it is its turn (`go`), the vehicle it
+// waits for, and the vehicles already waiting there (`waiting`, before it arrives: they go first).
+// Only vehicles it can see take part, so it may go before a hidden one that stopped first.
+function allWayPriority(world, control, visible) {
+  const st = world.allWay.status(world.ego, world, (v) => visible.includes(v));
+  if (!st) {
+    const junction = control.junction ?? world.map.stops.get(control.id)?.junction;
+    const queue = world.allWay
+      .at(junction, world)
+      .filter((e) => e.vehicle !== world.ego && visible.includes(e.vehicle))
+      .sort((a, b) => a.arrived - b.arrived);
+    return { arrived: false, go: false, wait_for: null, waiting: queue.map((e) => e.vehicle.id) };
+  }
+  return {
+    arrived: true,
+    go: st.go,
+    wait_for: st.wait_for ? st.wait_for.id : null,
+    waiting: st.before.map((v) => v.id),
+  };
+}
+
+// Seconds for the car to cover `distance` taking a turn: speeding up from `v` at TURN_ACCEL to at
+// most `vMax` (holding its speed if already faster).
+function clearTime(v, distance, vMax = TURN_MPS, world = null, frontS = 0) {
+  // (over what a registered feature has it take slowly and gently, black ice it has seen, say)
+  let accel = TURN_ACCEL;
+  if (world)
+    for (const pace of TURN_PACE) {
+      const x = pace(world, frontS, distance);
+      if (x) {
+        vMax = Math.max(0.5, Math.min(vMax, x.mps));
+        accel = x.accel;
+      }
+    }
+  const v0 = Math.min(Math.max(0, v), vMax);
+  const t1 = (vMax - v0) / accel,
+    d1 = ((v0 + vMax) / 2) * t1;
+  return d1 >= distance ? (Math.sqrt(v0 * v0 + 2 * accel * distance) - v0) / accel : t1 + (distance - d1) / vMax;
+}
+
+// Seconds until a vehicle covers `distance`: at its speed, or, while it speeds up, accelerating as it
+// is now (at most ETA_ACCEL_MAX) until it reaches its street's limit.
+function etaOf(world, n, distance, starting = false) {
+  if (distance <= 0) return 0;
+  const v = Math.max(0, n.v),
+    a = starting ? ETA_ACCEL_MAX : Math.min(ETA_ACCEL_MAX, Math.max(0, n.a || 0));
+  if (a < 0.05) return v > 0.05 ? distance / v : Infinity;
+  const vMax = Math.max(
+    v,
+    Math.min(n.spec?.maxSpeed ?? Infinity, world.map.nearestLane(n.x, n.y, n.psi, 6)?.lane.edgeRef.limit || 13.9),
+  );
+  const tTop = (vMax - v) / a,
+    dTop = ((v + vMax) / 2) * tTop;
+  return dTop >= distance ? (Math.sqrt(v * v + 2 * a * distance) - v) / a : tTop + (distance - dTop) / vMax;
+}
+
+// Turning right on a red light (see RTOR_MARGIN_S): whether the car has made its full stop at the
+// line, and the first thing it must wait for, if any (`wait_for`: a vehicle crossing the junction or
+// due from the left, a pedestrian about to cross, or the view to the left). The caller adds the
+// curb lane and a pedestrian already crossing, and sets `clear` and `go`. Traffic from the left
+// moves across the car's nose to its right: heading a right turn's worth (as classifyTurn reads
+// it) off the way the car came in, or close to the street it turns into (at a skewed junction the
+// street from the left need not run straight on into it).
+function turnOnRed(world, c, inter, frontS, visible, held = false) {
+  const { ego, route, map } = world;
+  // traffic from the left is looked for as far as the car can see, beyond TRAFFIC_RADIUS_M
+  const traffic = new Set(world.npcs);
+  const visibleNpcs = world.visibleObstaclesNear(ego.x, ego.y, DAYLIGHT_RANGE_M).filter((o) => traffic.has(o));
+  const entered = frontS > c.sRoute;
+  const out = {
+    stop_completed: world.egoStop.controlId === c.control.id && world.egoStop.completed,
+    entered,
+    need_s: null,
+    wait_for: null,
+    clear: false,
+    go: false,
+  };
+  const centre = [inter.x, inter.y];
+  const sCentre = c.sJunction ?? c.sRoute + 8;
+  const exit = route.headingAt(Math.min(route.length, sCentre + 15)),
+    inward = route.headingAt(c.sRoute);
+  const fromCrossStreet = (h) =>
+    Math.abs(wrap(h - exit)) <= RTOR_CONE ||
+    map.classifyTurn(wrap(h - inward)) === (c.turn === "left" ? "left" : "right");
+  const need =
+    clearTime(ego.v, Math.max(0, sCentre - frontS) + ego.spec.length, TURN_MPS, world, frontS) + RTOR_MARGIN_S;
+  out.need_s = need;
+  // (an advance green opposite sends protected left turns into the street the car turns into)
+  if (held && !entered) {
+    out.wait_for = { kind: "advance" };
+    return out;
+  }
+  for (const n of visibleNpcs) {
+    const dx = centre[0] - n.x,
+      dy = centre[1] - n.y,
+      d = Math.hypot(dx, dy);
+    if (d < JUNCTION_BOX_M) {
+      // moving across the junction (or pulling away); heading the car's way out of it, only short
+      // of the centre (a car that turned the same way just ahead of it is a leader)
+      const along = Math.abs(wrap(n.psi - exit)) <= Math.PI / 6,
+        beforeCentre = dx * Math.cos(exit) + dy * Math.sin(exit) > 0;
+      if (
+        (Math.abs(n.v) > 0.5 || (n.v > 0.05 && n.a > 0.3)) &&
+        Math.abs(wrap(n.psi - ego.psi)) > Math.PI / 6 &&
+        (!along || beforeCentre)
+      ) {
+        out.wait_for = { kind: "junction", id: n.id };
+        return out;
+      }
+      continue;
+    }
+    if (d > RTOR_LOOK_M || (n.v < 1 && !(n.v > 0.05 && n.a > 0.3)) || !fromCrossStreet(n.psi)) continue;
+    if ((dx * Math.cos(n.psi) + dy * Math.sin(n.psi)) / Math.max(d, 1e-6) < 0.3) continue;
+    // stopping short of the junction (for its own light, say)
+    if (n.a < -0.5 && (n.v * n.v) / (-2 * n.a) < d - JUNCTION_BOX_M) continue;
+    const eta = etaOf(world, n, d - JUNCTION_BOX_M / 2);
+    if (eta < need) {
+      out.wait_for = { kind: "vehicle", id: n.id, eta_s: eta };
+      return out;
+    }
+  }
+  const peds = world.crowd.list.filter((q) => visible.includes(q));
+  const ped = kerbConflict(
+    route.pts,
+    route.cum,
+    frontS - 3,
+    sCentre + RTOR_PAST_M,
+    world.crowd,
+    peds,
+    world.t,
+    RTOR_WALK_S,
+  );
+  if (ped) {
+    out.wait_for = { kind: "pedestrian", id: ped.id };
+    return out;
+  }
+  // the view along each street coming in from the left, as far as traffic on it covers in `need`
+  // (back along the approach, then straight on past its start)
+  if (!entered) {
+    for (const a of inter.approaches) {
+      const e = map.edges.get(a.edge);
+      if (!e || e.id === c.edge || !fromCrossStreet(map.headingIn(e.id))) continue;
+      const far = JUNCTION_BOX_M / 2 + (e.limit || 13.9) * need;
+      const at = (back) => alongApproach(map, e, back);
+      const reach = DAYLIGHT_RANGE_M - 1;
+      for (let k = 1, last = 0; k <= 4; k++) {
+        let back = (far * k) / 4,
+          p = at(back);
+        // past what the car can ever see: check as far as it can, then stop
+        if (Math.hypot(p[0] - ego.x, p[1] - ego.y) > reach) {
+          let lo = last,
+            hi = back;
+          for (let i = 0; i < 20; i++) {
+            const mid = (lo + hi) / 2,
+              q = at(mid);
+            if (Math.hypot(q[0] - ego.x, q[1] - ego.y) > reach) hi = mid;
+            else lo = mid;
+          }
+          back = lo;
+          p = at(back);
+        }
+        if (!world.visibility.canSee(ego, ...p)) {
+          out.wait_for = { kind: "view", sight_m: Math.round(last) };
+          return out;
+        }
+        if (back < (far * k) / 4) break;
+        last = back;
+      }
+      // hidden traffic (a registered feature's trafficSight, sim/hidden-traffic.js): nor may a
+      // vehicle's body hide that street's lanes
+      const sight = trafficSight(world);
+      for (let idx = 0; sight && idx < e.lanes; idx++) {
+        const lane = map.lane(e.id, idx),
+          seen = lane && sight.laneSight(world, ego, lane, JUNCTION_BOX_M / 2, far);
+        if (seen) {
+          out.wait_for = { kind: "view", sight_m: Math.round(seen.sight_m), hidden_by: seen.hidden_by };
+          return out;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// The point `back` metres before the end of street `e`, back along it and then straight on past its
+// start.
+function alongApproach(map, e, back) {
+  const L = e.cum[e.cum.length - 1],
+    h = map.headingOut(e.id);
+  const [x, y] = pointAt(e.pts, e.cum, Math.max(0, L - back)),
+    beyond = Math.max(0, back - L);
+  return [x - Math.cos(h) * beyond, y - Math.sin(h) * beyond];
+}
+
+// Giving way at a two-way stop or a junction without a sign or signal (see GIVE_WAY_MARGIN_S). The
+// rule the car's street follows there ("stop", "minor" or "equal"), the first vehicle it must wait
+// for (`wait_for`: one with the right of way, one due within 2 s, or one moving across the
+// junction), whether it can see far enough along the streets with the right of way over it
+// (`view_clear`, null further out than 40 m) and how far it can see along them (`sight_m`), where it
+// would stop to look (`peek_s_route`), whether it has stopped there (`peeked`), and where its front
+// bumper must stop now (`hold_s_route`, with `bumper_to_hold_m`), null when it may go (`go`).
+// Only vehicles it can see count, and only where they are: not where they plan to go.
+function giveWayAt(world, c, frontS) {
+  const { ego, route, map } = world;
+  const edge = map.edges.get(c.edge);
+  const inter = firstHookResult(PRIORITY_JUNCTION, world, c.control);
+  const node = inter?.id ?? edge.to,
+    centre = inter ? [inter.x, inter.y] : c.junction;
+  const rule = c.control.type === "stop" ? "stop" : c.control.rule;
+  const sCentre = c.sJunction ?? c.sRoute + 8;
+  const half = map.crossingHalfWidth(c.edge);
+  const peekS = c.sPeek;
+  const out = {
+    rule,
+    wait_for: null,
+    need_s: null,
+    view_clear: null,
+    sight_m: null,
+    peek_s_route: peekS,
+    peeked: false,
+    hold_s_route: null,
+    bumper_to_hold_m: null,
+    go: true,
+  };
+  if (!centre || frontS > peekS + 0.5) return out;
+  const turning = c.turn === "left" || c.turn === "right" || c.turn === "uturn";
+  const vMax = turning ? TURN_MPS : Math.max(TURN_MPS, (edge.limit || 11.2) * weather.speed);
+  const need =
+    clearTime(ego.v, Math.max(0, sCentre + half - frontS) + ego.spec.length, vMax, world, frontS) +
+    (ego.v > 1.5 ? GIVE_WAY_MARGIN_S : GIVE_WAY_REST_S);
+  out.need_s = need;
+  const inward = route.headingAt(c.sRoute),
+    exit = route.headingAt(Math.min(route.length, sCentre + 15));
+  for (const n of world.npcs) {
+    if (n.v < 1 && !(n.v > 0.05 && n.a > 0.3)) continue;
+    const dx = centre[0] - n.x,
+      dy = centre[1] - n.y,
+      d = Math.hypot(dx, dy);
+    if (d > ONCOMING_LOOK_M || !world.sees(ego, n)) continue;
+    const rel = wrap(n.psi - inward);
+    if (PRIORITY_TRAFFIC_OUTSIDE.some((outside) => outside(world, c.control, n, rule, false))) continue;
+    if (d < JUNCTION_BOX_M) {
+      // moving across the junction (not coming straight on toward the car, and heading the car's way
+      // out of it only short of the centre: one just ahead of it, gone the same way, is a leader)
+      const along = Math.abs(wrap(n.psi - exit)) <= Math.PI / 6,
+        beforeCentre = dx * Math.cos(exit) + dy * Math.sin(exit) > 0;
+      if (Math.abs(rel) > Math.PI / 6 && Math.abs(rel) < (Math.PI * 5) / 6 && (!along || beforeCentre)) {
+        out.wait_for = { kind: "junction", id: n.id };
+        break;
+      }
+      continue;
+    }
+    if (Math.abs(rel) < Math.PI / 6 || Math.abs(rel) > (Math.PI * 5) / 6) continue;
+    if ((dx * Math.cos(n.psi) + dy * Math.sin(n.psi)) / Math.max(d, 1e-6) < 0.3) continue;
+    // brake lights: stopping short of the junction (giving way to the car, say)
+    if (n.a < -0.5 && (n.v * n.v) / (-2 * n.a) < d - JUNCTION_BOX_M) continue;
+    const eta = etaOf(world, n, d - JUNCTION_BOX_M / 2);
+    // the street it is on (from the lane it is in, not where it plans to go); a vehicle between
+    // streets has the right of way over a stop sign or a smaller road, and from the right
+    const a = approachTo(map, n, node, false);
+    const preferredSide = map.drivingSide === "left" ? rel < 0 : rel > 0;
+    const first = rule === "major" ? false : a ? outranks(map, a.edge, c.edge, world) : rule !== "equal" || preferredSide;
+    if ((first && eta < need) || (rule !== "major" && eta < IMMEDIATE_S)) {
+      out.wait_for = { kind: "vehicle", id: n.id, eta_s: eta };
+      break;
+    }
+  }
+  // stopped where it looks from, now or since it last stopped there
+  const atPeek = (frontS >= peekS - PEEK_AT_M && Math.abs(ego.v) < 0.2) || world.egoPeek === c.control.id;
+  if (!out.wait_for && c.sRoute - frontS < VIEW_CHECK_M) {
+    out.view_clear = true;
+    for (const id of inter ? inter.approaches.map((a) => a.edge) : map.inn.get(node) || []) {
+      if (!outranks(map, id, c.edge, world)) continue;
+      const e = map.edges.get(id),
+        far = JUNCTION_BOX_M / 2 + (e.limit || 13.9) * weather.speed * need;
+      let last = 0,
+        blocked = false;
+      for (let back = JUNCTION_BOX_M / 2; ; back += VIEW_STEP_M) {
+        const b = Math.min(back, far),
+          p = alongApproach(map, e, b);
+        // as far as the car can see at all, in this weather and light
+        if (Math.hypot(p[0] - ego.x, p[1] - ego.y) > world.visibility.rangeAt(ego, ...p)) break;
+        // (or what a registered feature puts in the way, a high snowbank at the corner, say)
+        if (world.visibility.occluded([ego.x, ego.y], p) || BLOCKS_VIEW.some((b) => b(world, [ego.x, ego.y], p))) {
+          blocked = true;
+          break;
+        }
+        last = b;
+        if (b >= far) break;
+      }
+      // (how far it sees along the street it cannot see far enough along)
+      if (blocked) {
+        out.view_clear = false;
+        out.sight_m = out.sight_m === null ? last : Math.min(out.sight_m, last);
+      }
+      // hidden traffic (a registered feature's trafficSight, sim/hidden-traffic.js): a vehicle's body
+      // may hide the street's lanes where buildings do not
+      const sight = trafficSight(world);
+      for (let idx = 0; sight && !blocked && idx < e.lanes; idx++) {
+        const lane = map.lane(id, idx),
+          seen = lane && sight.laneSight(world, ego, lane, JUNCTION_BOX_M / 2, far);
+        if (!seen) continue;
+        out.view_clear = false;
+        if (out.sight_m === null || seen.sight_m < out.sight_m) {
+          out.sight_m = seen.sight_m;
+          out.hidden_by = seen.hidden_by;
+        }
+      }
+    }
+    out.peeked = !out.view_clear && atPeek;
+    // A vehicle hiding the view moves on before long, unlike a building: stopped where it looks from,
+    // the car waits up to HIDDEN_HOLD_S for it to, before going as it would past a building.
+    if (out.hidden_by && out.peeked && world.egoPeek === c.control.id && world.t - world.egoPeekAt < HIDDEN_HOLD_S)
+      out.waiting_to_see = true;
+  }
+  out.hold_s_route = out.wait_for
+    ? frontS < c.sRoute - 0.3
+      ? c.sRoute
+      : peekS
+    : out.view_clear === false && (!out.peeked || out.waiting_to_see)
+      ? peekS
+      : null;
+  if (out.hold_s_route !== null) out.bumper_to_hold_m = out.hold_s_route - frontS;
+  out.go = out.hold_s_route === null;
+  return out;
+}
+
+// Route arc length at which a lane change has moved the car LANE_CLEAR_M away from the lane it left.
+function laneClearS(shift, fromCenter, toCenter) {
+  const need = LANE_CLEAR_M / Math.max(LANE_CLEAR_M, Math.abs(toCenter - fromCenter));
+  let u = 0;
+  while (u < 1 && u * u * (3 - 2 * u) < need) u += 0.02;
+  return shift.start + u * shift.len;
+}
+
+// The lanes either side of the car's lane that run beside the route: the nearest vehicle ahead and
+// behind in each, whether the gap fits a lane change, the speed the car could keep there, and
+// whether a change is on offer: "pass" to get past a slow or stopped vehicle in this lane, "return"
+// toward the route's lane, or "abort" to go back to the lane a change started from.
+function laneOptions(snap, world) {
+  const { route, lane, ego } = snap;
+  const p = snap.routeProj,
+    s = p.s,
+    FRONT = ego.front_m,
+    REAR = world.ego.spec.rearOverhang;
+  const vehicles = snap.observed.filter((o) => o.kind !== "pedestrian" && isTrafficObstacle(o));
+  const free = desiredSpeed({ ...snap, following: null }).v;
+  const i = snap.intersection;
+  const line = snap.control_line_m ?? (i ? i.bumper_to_line_m : Infinity);
+  const inJunction = (limit) => line < limit && line > -12;
+  const f = snap.following;
+  // A car waiting at the junction is a queue, not something to pass, and so is a slow or stopped car
+  // in the lane the route takes for a turn coming up: the car waits behind it rather than overtake.
+  const turnLane =
+    lane.route_ahead || (snap.nav && snap.nav.next_turn !== "none" && snap.nav.turn_in_m < PREPARE_LANE_M);
+  const slowAhead =
+    f &&
+    f.gap_m < 60 &&
+    (f.speed < 0.5 || f.speed < free - 2.5 || f.kind !== "car") &&
+    !(i && line < f.gap_m + 20) &&
+    !(turnLane && f.kind === "car");
+  for (const dir of ["left", "right"]) {
+    const delta = lane.delta + (dir === "left" ? -1 : 1);
+    const span = route.laneSpan(s, delta);
+    if (!span) continue;
+    const side = {
+      delta,
+      dir,
+      center: span.offset,
+      until_s: delta ? span.until : null,
+      leader: null,
+      rear: null,
+      alongside: false,
+    };
+    for (const o of vehicles) {
+      const q = route.project(o.x, o.y, p.index);
+      if (!q || Math.abs(q.lateral + route.frameMove(s, q.s) - span.offset) > 1.7) continue;
+      // (beyond either end of the route, along the line it starts or ends on: a vehicle behind a route
+      // that starts where the car is projects onto its start, and is not alongside the car)
+      const qs =
+        q.s <= 0 || q.s >= route.length
+          ? q.s + (o.x - q.point[0]) * Math.cos(q.heading) + (o.y - q.point[1]) * Math.sin(q.heading)
+          : q.s;
+      if (Math.abs(qs - s) > TRAFFIC_RADIUS_M) continue;
+      if (Math.abs(o.v) > 0.5 && Math.abs(wrap(o.psi - q.heading)) > Math.PI / 2) continue;
+      const spec = o.spec || CAR;
+      const ahead = qs - spec.rearOverhang - (s + FRONT),
+        behind = s - REAR - (qs + spec.length - spec.rearOverhang);
+      if (ahead > 0) {
+        if (!side.leader || ahead < side.leader.gap_m)
+          side.leader = { id: o.id, gap_m: ahead, speed: Math.max(0, o.v) };
+      } else if (behind > 0) {
+        if (!side.rear || behind < side.rear.gap_m) side.rear = { id: o.id, gap_m: behind, speed: Math.max(0, o.v) };
+      } else side.alongside = true;
+    }
+    const v = Math.max(0, ego.v);
+    side.gap_ok =
+      !side.alongside &&
+      (!side.leader || side.leader.gap_m >= LANE_GAP_M + Math.max(0, v - side.leader.speed) * GAP_AHEAD_S) &&
+      (!side.rear || side.rear.gap_m >= LANE_GAP_M + Math.max(0, side.rear.speed - v) * GAP_BEHIND_S) &&
+      !LANE_GAP_BLOCKED.some((blocked) => blocked(snap, side));
+    const sideFollowing = side.leader ? { gap_m: side.leader.gap_m, speed: side.leader.speed } : null;
+    if (sideFollowing) {
+      const policy = firstHookResult(FOLLOWING_POLICY, world, world.ego, sideFollowing);
+      if (policy) sideFollowing.policy = policy;
+    }
+    const sideSnap = { ...snap, following: sideFollowing };
+    for (const adjust of LANE_TARGET_FIELDS) adjust(sideSnap, span.offset);
+    side.target_v = desiredSpeed(sideSnap).v;
+    const room = (side.until_s ?? route.length) - (s + FRONT);
+    if (lane.shift) side.offer = delta === lane.from_delta && !inJunction(CHANGE_JUNCTION_M) ? "abort" : null;
+    else if (Math.abs(delta) < Math.abs(lane.delta)) side.offer = inJunction(CHANGE_JUNCTION_M) ? null : "return";
+    else
+      side.offer =
+        slowAhead &&
+        !LANE_PASS_BLOCKED.some((blocked) => blocked(snap, side, f)) &&
+        side.target_v > f.speed + 2 &&
+        room >= Math.max(80, 2 * laneChangeLength(v) + 30) &&
+        !inJunction(PASS_JUNCTION_M)
+          ? "pass"
+          : firstHookResult(AFTER_PASSING, snap, side, {
+              dir,
+              routeLength: route.length,
+              inJunction,
+              changeMargin: CHANGE_JUNCTION_M,
+            });
+    if (!side.offer)
+      side.offer = firstHookResult(LANE_OFFER, snap, side, {
+        dir,
+        turnLane,
+        room,
+        v,
+        inJunction,
+        junctionMargin: PASS_JUNCTION_M,
+      });
+    if (LANE_OFFER_BLOCKED.some((blocked) => blocked(world, route, s, lane.route_index + delta))) side.offer = null;
+    lane.sides[dir] = side;
+  }
+}
+
+// The speed code would like right now: limit, upcoming curvature, the gap ahead, a required stop
+// line, and the destination. Brains see it as `target_speed`; the rules brain drives to it.
+export function desiredSpeed(snap) {
+  const FRONT = snap.ego?.front_m ?? CAR.length - CAR.rearOverhang;
+  const decel = comfort().decel;
+  let v = snap.limit;
+  const reasons = [];
+  if (weather.speed < 1) {
+    v = snap.limit * weather.speed;
+    reasons.push(weather.label);
+  }
+  const targetCtx = { decel, FRONT, stopSpeedFor, holdSpeed };
+  for (const target of TARGET.restrictions) v = target(snap, v, reasons, targetCtx);
+  if (snap.visibility) {
+    const visibleSpeed = snap.visibility.safe_speed_mps ?? visibilitySpeed(snap.visibility.range_m, FRONT);
+    if (visibleSpeed < v) {
+      v = visibleSpeed;
+      reasons.push("limited visibility");
+    }
+  }
+  for (const target of TARGET.beforeCurve) v = target(snap, v, reasons, targetCtx);
+  if (snap.route && snap.routeProj) {
+    const curve = curveProfileSpeed(snap.route, snap.routeProj.s);
+    if (curve.v < v) {
+      v = curve.v;
+      reasons.push(curve.at < 4 ? "curve" : "upcoming turn");
+    }
+    // a lower limit on the next street: be down to it, gently, a little before the car gets there
+    for (const { at, limit } of snap.route.limitsAhead ? snap.route.limitsAhead(snap.routeProj.s) : []) {
+      const lim = limit * Math.min(weather.speed, 1);
+      const vl = Math.sqrt(lim * lim + 2 * decel * 0.6 * Math.max(0, at - snap.routeProj.s - FRONT - 15));
+      if (vl < v) {
+        v = vl;
+        reasons.push("lower limit ahead");
+      }
+    }
+  }
+  // a school or playground zone: down to its limit by the time the front reaches its sign, gently
+  const z = snap.speed_zone;
+  if (z?.in_zone) reasons.push(ZONE_NAMES[z.kind]);
+  else if (z) {
+    const lim = z.limit_mps * Math.min(weather.speed, 1);
+    const vz = Math.sqrt(lim * lim + 2 * decel * 0.6 * Math.max(0, z.starts_in_m - 2));
+    if (vz < v) {
+      v = vz;
+      reasons.push(`${ZONE_NAMES[z.kind]} ahead`);
+    }
+  }
+  for (const cap of TARGET.beforeRoadside) v = cap(snap, v, reasons);
+  for (const cap of TARGET.beforeParked) v = cap(snap, v, reasons, targetCtx);
+  // (cars parked at the kerb that hide the sidewalk, say: sim/features/hidden-hazards.js)
+  for (const cap of TARGET.blindSpots) v = cap(snap, v, reasons, targetCtx);
+  if (snap.following) {
+    // close in on the leader gently, and never faster than lets the car stop comfortably behind it
+    // even if it brakes hard (it is assumed able to stop at 4 m/s^2)
+    const f = snap.following,
+      lead = Math.max(0, f.speed);
+    const safe = Math.max(0, f.gap_m - 4);
+    const room = Math.max(0, f.gap_m - 3 + (lead * lead) / (2 * 4));
+    const vf = f.policy?.safe_speed_mps ?? Math.min(lead + Math.min(2, safe / 3), stopSpeedFor(room, decel));
+    if (vf < v) {
+      v = vf;
+      reasons.push(f.policy ? "leave braking room ahead" : "car ahead");
+    }
+  }
+  for (const adjust of TARGET.afterLeader) v = adjust(snap, v, reasons, targetCtx);
+  const i = snap.intersection;
+  const directive = junctionPlan(i);
+  const decision = signalDecision(i);
+  // (a car just past a signal's line, short of CLEARING_M, still stops for it, unless it is turning
+  // right or left on red)
+  if (
+    i &&
+    !i.clear_entered &&
+    (i.control === "signal" ? i.bumper_to_line_m > -CLEARING_M : !i.entered) &&
+    ((i.control === "signal" && directive?.direction === "stop") ||
+      (i.control === "signal" &&
+        !directive &&
+        (i.signal === "red" || (i.signal === "yellow" && decision?.stop !== false) || i.signal === "unknown") &&
+        !redTurnAllowed(i)) ||
+      (i.control === "stop" && !i.stop_completed))
+  ) {
+    // inside the stop zone the target is a full stop; before it, the speed from which the car can still stop at the line
+    const vs = decision?.stop
+      ? stopSpeedFor(
+          Math.max(0, i.bumper_to_line_m - 0.5 - Math.max(0, snap.ego.v) * decision.reaction_s),
+          decision.stop_decel,
+        )
+      : i.bumper_to_line_m < STOP_ZONE_M
+        ? 0
+        : stopSpeedFor(Math.max(0, i.bumper_to_line_m - 0.5), decel);
+    if (vs < v) {
+      v = vs;
+      reasons.push(directive?.stopReason ?? (i.control === "signal" ? `${i.signal} light` : "stop sign"));
+    }
+  }
+  for (const cap of clearingLimits(snap)) {
+    v = Math.min(v, cap.speed);
+    reasons.push(cap.reason);
+  }
+  if (i && i.control === "stop" && i.stop_completed && i.cross_traffic_moving && !i.entered) {
+    v = 0;
+    reasons.push("cross traffic");
+  }
+  if (waitsItsTurn(i)) {
+    v = 0;
+    reasons.push("waiting its turn");
+  }
+  // giving way at a two-way stop or a junction without a sign: stop where it must; to look along a
+  // street it cannot see, slow so it can stop, then, from the stop zone before the line, creep up to
+  // the point it looks from
+  const g = i?.give_way;
+  if (g && g.bumper_to_hold_m !== null) {
+    const room = g.bumper_to_hold_m;
+    const vg = g.wait_for
+      ? room < 1.0
+        ? 0
+        : stopSpeedFor(room - 0.5, decel)
+      : room < PEEK_AT_M
+        ? 0
+        : i.bumper_to_line_m < STOP_ZONE_M
+          ? PEEK_MPS
+          : Math.max(PEEK_MPS, stopSpeedFor(room - 0.3, decel));
+    if (vg < v) {
+      v = vg;
+      reasons.push(g.wait_for ? "giving way" : "looking for traffic");
+    }
+  }
+  if (i && i.control === "yield" && !i.entered) {
+    const entry = YIELD_ENTRY_MPS * Math.sqrt(decel / 2.5);
+    // roundabout: stop at the line for traffic in the ring, otherwise enter at a walking-plus pace
+    const vy = i.cross_traffic_moving
+      ? i.bumper_to_line_m < STOP_ZONE_M
+        ? 0
+        : stopSpeedFor(Math.max(0, i.bumper_to_line_m - 0.5), decel)
+      : Math.sqrt(entry * entry + 2 * decel * Math.max(0, i.bumper_to_line_m));
+    if (vy < v) {
+      v = vy;
+      reasons.push(i.cross_traffic_moving ? "yield to roundabout traffic" : "roundabout");
+    }
+  }
+  // (a line it cannot see past yet: a roundabout's yield line, the wait point of a left turn)
+  const blind = i?.blind_approach;
+  if (blind && blind.speed_mps < v) {
+    v = blind.speed_mps;
+    reasons.push(blind.for === "roundabout" ? "limited roundabout visibility" : "limited view of oncoming traffic");
+  }
+  if (i?.oncoming) {
+    const room = i.oncoming.bumper_to_yield_m;
+    const vo = room < 1.5 ? 0 : stopSpeedFor(room - 1.0, decel);
+    if (vo < v) {
+      v = vo;
+      reasons.push("oncoming traffic");
+    }
+  }
+  if (snap.right_hook) {
+    const room = snap.right_hook.bumper_to_yield_m;
+    const vh = holdSpeed(room, decel);
+    if (vh < v) {
+      v = vh;
+      reasons.push("cyclist on the right");
+    }
+  }
+  for (const cap of TARGET.beforeRunner) v = cap(snap, v, reasons, targetCtx);
+  for (const target of TARGET.driveways) v = target(snap, v, reasons, targetCtx);
+  for (const target of TARGET.streetHazards) v = target(snap, v, reasons, targetCtx);
+  for (const target of TARGET.beforeEmergency) v = target(snap, v, reasons, targetCtx);
+  for (const target of TARGET.buses) v = target(snap, v, reasons, targetCtx);
+  for (const target of TARGET.afterBus) v = target(snap, v, reasons, targetCtx);
+  for (const target of TARGET.beforeCrosswalk) v = target(snap, v, reasons);
+  if (snap.crosswalk_stop) {
+    const room = snap.crosswalk_stop.bumper_to_stop_m;
+    const vc = holdSpeed(room, decel);
+    if (vc < v) {
+      v = vc;
+      reasons.push("car stopped at a crosswalk");
+    }
+  }
+  for (const cap of TARGET.afterCrosswalk) v = cap(snap, v, reasons, targetCtx);
+  for (const cap of TARGET.afterSchoolBus) v = cap(snap, v, reasons, targetCtx);
+  for (const cap of TARGET.streetcars) v = cap(snap, v, reasons, targetCtx);
+  for (const cap of TARGET.beforeMerge) v = cap(snap, v, reasons, targetCtx);
+  for (const cap of TARGET.beforeParking) v = cap(snap, v, reasons, targetCtx);
+  for (const cap of TARGET.parking) v = cap(snap, v, reasons, targetCtx);
+  // a signal it could not clear for traffic past the junction: wait at the line
+  const jb = snap.junction_box;
+  if (jb) {
+    const room = jb.bumper_to_stop_m;
+    const vj = holdSpeed(room, decel);
+    if (vj < v) {
+      v = vj;
+      reasons.push("no room past the junction");
+    }
+  }
+  if (snap.pedestrian) {
+    const room = snap.pedestrian.bumper_to_crosswalk_m - CROSSWALK_STOP_M;
+    const vp = room < 1.0 ? 0 : stopSpeedFor(room, decel);
+    if (vp < v) {
+      v = vp;
+      reasons.push("pedestrian crossing");
+    }
+  }
+  // (a space to park in at the destination, say: sim/features/destination-parking.js)
+  for (const cap of TARGET.destination) v = cap(snap, v, reasons, targetCtx);
+  if (snap.nav && snap.nav.turn_round_in_m !== undefined) {
+    const vr = stopSpeedFor(Math.max(0, snap.nav.turn_round_in_m), decel);
+    if (vr < v) {
+      v = vr;
+      reasons.push("turning round ahead");
+    }
+  }
+  if (snap.nav) {
+    const vd = stopSpeedFor(Math.max(0, snap.nav.remaining_m - 1), decel * 0.8);
+    if (vd < v) {
+      v = vd;
+      reasons.push("destination");
+    }
+  }
+  return { v: Math.max(0, v), reasons };
+}
+
+// Stopped at an all-way stop, waiting for a vehicle that goes first (a car that overshot the line
+// still waits there; one well into the junction is clearing it).
+export function waitsItsTurn(i) {
+  return !!(
+    i &&
+    i.control === "stop" &&
+    i.stop_completed &&
+    i.priority?.arrived &&
+    !i.priority.go &&
+    i.bumper_to_line_m > -CLEARING_M
+  );
+}
+
+// Include one second of sensing, decision and actuator delay in the stopping envelope.
+function visibilitySpeed(range, FRONT = CAR.length - CAR.rearOverhang) {
+  const decel = comfort().decel,
+    room = Math.max(0, range - FRONT - 5);
+  return Math.sqrt(decel * decel + 2 * decel * room) - decel;
+}
+
+function stopSpeedFor(distance, decel) {
+  return distance <= 0 ? 0 : Math.sqrt(2 * decel * distance);
+}
+
+function holdSpeed(room, decel) {
+  return room < 1 ? 0 : stopSpeedFor(room - 0.5, decel);
+}
+
+// Hazard flags decide the decision interval.
+export function hazardFlags(snap) {
+  const f = [];
+  if (snap.intersection && snap.intersection.bumper_to_line_m < 60) f.push("intersection");
+  if (snap.intersection?.oncoming) f.push("oncoming");
+  if (snap.nav && snap.nav.next_turn !== "none" && snap.nav.turn_in_m < 50) f.push("turn");
+  if (snap.following && snap.following.gap_m < 15) f.push("following");
+  if (snap.roadside?.some((o) => o.kind !== "parked car")) f.push("roadside activity");
+  if (snap.pedestrian) f.push("pedestrian");
+  if (snap.right_hook) f.push("cyclist");
+  for (const flag of HAZARD.afterRightHook) {
+    const label = flag(snap);
+    if (label) f.push(label);
+  }
+  for (const flag of HAZARD.buses) {
+    const label = flag(snap);
+    if (label) f.push(label);
+  }
+  if (snap.crosswalk_stop) f.push("crosswalk");
+  for (const flag of HAZARD.afterCrosswalk) {
+    const label = flag(snap);
+    if (label) f.push(label);
+  }
+  if (snap.junction_box) f.push("junction box");
+  for (const flag of HAZARD.beforeWorkZone) {
+    const label = flag(snap);
+    if (label) f.push(label);
+  }
+  for (const flag of HAZARD.parkingApproach) {
+    const label = flag(snap);
+    if (label) f.push(label);
+  }
+  for (const flag of HAZARD.parking) {
+    const label = flag(snap);
+    if (label) f.push(label);
+  }
+  for (const flag of HAZARD.afterParking) {
+    const label = flag(snap);
+    if (label) f.push(label);
+  }
+  for (const flag of HAZARD.beforeRunner) {
+    const label = flag(snap);
+    if (label) f.push(label);
+  }
+  for (const flag of HAZARD.driveways) {
+    const x = flag(snap);
+    if (Array.isArray(x)) f.push(...x);
+    else if (x) f.push(x);
+  }
+  for (const flag of HAZARD.streetHazards) {
+    const x = flag(snap);
+    if (Array.isArray(x)) f.push(...x);
+    else if (x) f.push(x);
+  }
+  for (const flag of HAZARD.rearTraffic) {
+    const x = flag(snap);
+    if (Array.isArray(x)) f.push(...x);
+    else if (x) f.push(x);
+  }
+  for (const flag of HAZARD.late) {
+    const x = flag(snap);
+    if (Array.isArray(x)) f.push(...x);
+    else if (x) f.push(x);
+  }
+  for (const flag of HAZARD.destination) {
+    const label = flag(snap);
+    if (label) f.push(label);
+  }
+  for (const flag of HAZARD.blindSpots) {
+    const label = flag(snap);
+    if (label) f.push(label);
+  }
+  if (snap.traffic.some((t) => t.ahead > 0 && t.ahead < 25 && Math.abs(t.right) < 8)) f.push("traffic");
+  if (snap.routeProj && Math.abs(snap.lane ? snap.lane.lateral : snap.routeProj.lateral) > 0.8) f.push("lane");
+  if (snap.lane && (snap.lane.shift || snap.lane.delta)) f.push("lane change");
+  if (!snap.road.on_road) f.push("off_road");
+  if (snap.stuck) f.push("stuck");
+  if (snap.current_path_hazard) f.push("hazard");
+  if (snap.nav && snap.nav.remaining_m < 30) f.push("arriving");
+  return f;
+}

@@ -1,0 +1,144 @@
+name: Seeded benchmark
+# Rules over the seeded Kitsilano suite, in the bare world (every opt-in feature off, as the
+# benchmark always was) and the city world (the free drive's features: static/js/sim/free-drive.js).
+# Every change runs both in dry weather; the weekly run adds the city world in fog, rain and snow.
+# Any route that fails, throws or gets stuck fails the job (scripts/bench_node.mjs --check 1). Each leg
+# also lists, report-only, the routes that differ from the newest committed run under the same
+# conditions in data/runs/ (--baseline newest), so a change that moves results shows where.
+# The runner has 4 vCPUs and each drive uses one, so a leg drives 4 routes at a time (--jobs 4, each
+# route in its own process) and the hard slice runs 4 of its configurations at a time. Every drive
+# starts from a fresh world, so the results are the ones a one-at-a-time run gives; the --baseline
+# comparison in each leg's summary would show any route that moved.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  suite:
+    name: ${{ matrix.hard && 'Hard city slice' || format('{0} world, {1}', matrix.features, matrix.weather) }}
+    runs-on: ubuntu-24.04
+    # One route at a time on GitHub's standard runner, the city dry leg took 14-20 min; weekly and
+    # manual legs (fog, rain and snow too) took up to twice that. Four at a time cuts them to about a
+    # third; the limits keep their old headroom.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 120 || 45 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        features: [bare, city]
+        weather: [dry, fog, rain, snow]
+        scheduled:
+          - ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        exclude:
+          # every change: dry only; the bare world's other weathers stay as recorded in docs/rules-baseline.md
+          - features: bare
+            weather: fog
+          - features: bare
+            weather: rain
+          - features: bare
+            weather: snow
+          - scheduled: false
+            weather: fog
+          - scheduled: false
+            weather: rain
+          - scheduled: false
+            weather: snow
+        include:
+          - { features: hard-city, hard: true }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Start the local server
+        run: |
+          PORT=8331 uv run --locked server.py > server.log 2>&1 &
+          bash .github/workflows/wait-for-local-server.sh 8331 /bench "$!"
+      - name: Rules, Kitsilano, suite seed 1
+        if: ${{ !matrix.hard }}
+        env:
+          FEATURES: ${{ matrix.features }}
+          WEATHER: ${{ matrix.weather }}
+        run: >
+          node --experimental-default-type=module scripts/bench_node.mjs --port 8331 --map kitsilano
+          --features "$FEATURES" --weather "$WEATHER" --jobs 4 --require-count --check 1 --json benchmark.json
+          --summary "$GITHUB_STEP_SUMMARY" --baseline newest
+      # (each failed route with its first step and the command that reruns it on Boat: scripts/triage.mjs)
+      - name: Triage of the failed routes
+        if: ${{ failure() && !matrix.hard && hashFiles('benchmark.json') != '' }}
+        continue-on-error: true
+        run: node scripts/triage.mjs --bench benchmark.json --format issue >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && !matrix.hard && hashFiles('benchmark.json') != '' }}
+        with:
+          name: benchmark-${{ matrix.features }}-${{ matrix.weather }}
+          path: benchmark.json
+          retention-days: 7
+      - name: Rules, fixed hard city slice
+        if: ${{ matrix.hard }}
+        run: >
+          node --experimental-default-type=module scripts/soak.mjs --port 8331 --jobs 4
+          --mode hard --json hard-city.json
+      # (the slice's legs, conditions and route verdicts in the run summary: scripts/hard_city_report.mjs)
+      - name: Hard city slice summary
+        if: ${{ !cancelled() && matrix.hard && hashFiles('hard-city.json') != '' }}
+        run: >
+          node --experimental-default-type=module scripts/hard_city_report.mjs --format markdown
+          --output hard-city.md hard-city.json && cat hard-city.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Triage of the hard slice's failed routes
+        if: ${{ failure() && matrix.hard && hashFiles('hard-city.json') != '' }}
+        continue-on-error: true
+        run: node scripts/triage.mjs --hard hard-city.json --format issue >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && matrix.hard && hashFiles('hard-city.json') != '' }}
+        with:
+          name: hard-city
+          path: hard-city.json
+          retention-days: 7
+      - name: Server log
+        if: failure() && hashFiles('server.log') != ''
+        run: tail -n 200 server.log
+      # (the whole log, when a leg fails and the last 200 lines are not enough)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && hashFiles('server.log') != ''
+        with:
+          name: server-log-${{ matrix.hard && 'hard-city' || format('{0}-{1}', matrix.features, matrix.weather) }}
+          path: server.log
+          retention-days: 7
+
+  # The check the main ruleset requires. A job that a failed job `needs` is skipped, and a skipped
+  # required check counts as passing, so this runs always() and passes only if every benchmark leg passed.
+  bench-passed:
+    name: Benchmark passed
+    needs: [suite]
+    if: always()
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        run: |
+          set -o pipefail
+          failed=$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"' <<< "$RESULTS")
+          if [[ -n "$failed" ]]; then
+            printf 'Required jobs did not pass:\n%s\n' "$failed"
+            exit 1
+          fi
+          jq -e 'type == "object" and length > 0' <<< "$RESULTS" >/dev/null
+        env:
+          RESULTS: ${{ toJSON(needs) }}

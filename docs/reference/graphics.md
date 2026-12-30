@@ -1,0 +1,558 @@
+# Graphics and recent rendering fixes
+
+The [11 December 2026 graphics audit](../graphics-audit.md) reviews the driving view, profiles
+all twelve combinations of quality and weather, and proposes the next round of work.
+
+## Drive the reference block
+
+Open Drive Lab with `L` and choose **Afternoon** or **Rain at night** under the West 8th
+crossing. You can also [go straight to the crossing](http://localhost:8322/?showcase=crossing&quality=high) or
+[repeat it in rain at night](http://localhost:8322/?showcase=crossing&quality=high&weather=rain&time=night).
+Use **View** or `C` twice to go from chase through orbit to the hood. A pedestrian steps out
+from behind a parked vehicle. **Pedestrian ahead** reports what the driver senses and
+**Braking** reports deceleration. They can appear separately. New drives show the route.
+Rewind also shows the paths the driver considered. Use **candidates** in the decision
+inspector to change either view. AI eyes always includes those paths. See the
+[paired views and recordings](../validation/graphics-2026-12-12/README.md).
+
+Two other bookmarks follow [West 6th](http://localhost:8322/?showcase=stop&quality=high)
+and [a right turn from Yew to West Broadway](http://localhost:8322/?showcase=turn&quality=high).
+Each uses the Watch player with a fixed Kitsilano route, the local Rules driver, parked
+vehicles and a seeded crowd. There is no moving traffic in these drives. `weather` and
+`time` work as in free drive. An explicit challenge or Watch replay takes priority.
+Changing cameras leaves the driver, clock and route alone. **Copy setup link** in
+the drive report shares the same bookmark and conditions.
+
+For a quick replay check, let the wet drive run for 12 seconds. Choose **Rewind**
+and step to 10.5 seconds. The centre stop lamp and **Braking** should be on.
+At 9 seconds the lamp is dark and the pedestrian is still ahead. During review
+the lamp uses the saved acceleration, since speed is constant between half-second
+checkpoints. Wheel rotation follows elapsed replay time. At a seek the suspension
+starts at the load for the recorded acceleration. Its exact earlier oscillation
+is absent from the recording.
+
+If the browser loses its WebGL context, the drive and replay pause and the shutter
+timer is cancelled. Close any dialog to reach **Reload graphics**. Reloading starts
+the drive over. It discards the current recording and any photos saved only in
+the live gallery.
+
+## Weather and light
+
+![Kitsilano in rain at night with the driving HUD](../night-hud.jpg)
+
+The sky draws a drifting procedural cloud deck. Each cloud is lit from the sun's side, with a
+silver rim near the sun. Coverage follows the weather: scattered fair-weather cumulus when dry and
+a continuous low deck in rain or snow; fog hides it. At dusk the clouds take the sun's colour, and
+at night they reflect the city's glow. Wet roads and car paint reflect the same clouds through the
+environment map.
+
+## Sky and aerial perspective
+
+In clear daylight the sky's colour and its variation around the sky come from single scattering
+of sunlight by air (Rayleigh) and haze (Mie), using the air mass along each ray (`scatterSky` in
+`static/js/render/scene.js`, mirrored by `skyScatter` in `atmosphere.js`). The tuned keyframes keep
+the brightness from horizon to zenith; scattering makes the sky deepest blue a quarter-turn from
+the sun, whiter and brighter toward it, and red toward a low sun. Haze is heavier in rain, snow and
+fog. Cloud and night hand back to the keyframed greys and blues. While the sun is just below the
+horizon, the pink Belt of Venus stands over the Earth's blue shadow opposite it; a clear night
+glows faintly orange over the city; stars scintillate, and the moon wears a soft corona in haze.
+The sun is a limb-darkened disk.
+
+The night sky has more in it than stars of one colour. Stars range from blue-white to orange, a few
+in each hundred are bright, and the city's light washes all but the brightest out of the low sky.
+The moon is lit on the side that faces the sun, so it shows a phase, with darker maria and a faint
+earthshine on its dark side. In the half hour after sunset the evening star stands low in the west
+(before sunrise, the morning star in the east). On a fair day thin cirrus streaks run high above
+the cumulus; because it is so high it stays lit gold and then pink after the street has lost the
+sun, and the undersides of the cumulus glow orange for a few minutes after sunset too. A low sun
+behind broken cloud fans out crepuscular rays, and near the horizon the sun's disk is squashed into
+an oval, as refraction lifts its lower limb more than its upper one. Lawns carry dew on a clear
+early morning, darker and glossier until mid-morning. On a clear night the Milky Way crosses the dark
+part of the sky, a shooting star falls now and then, and airliners pass over with their red and green
+wingtip lights and a white flash.
+
+Fog is aerial perspective. The fog colour is the sky's own horizon, and the sky turns to that
+colour near the horizon (more so in thicker fog), so distant streets fade into the sky behind
+them and distant clouds sink into the haze. Fog thins with height, so towers and hilltops rise
+out of a fog bank (the thicker the fog, the shallower its layer), and in lit materials the fog
+toward the sun or moon glows with its light. A dry morning carries a light haze that burns off by
+mid-morning. These are patches to Three's fog shader chunks in `scene.js` and apply to every
+fogged material.
+
+Thick fog lies in banks about 90 m across (`FOG_BANK_M`): the fog along each ray is scaled by
+noise at the ray's middle and end, so a street thickens and clears as you drive through it.
+
+When the light changes (a new weather, a jump of the clock) the exposure adapts over about a
+second instead of jumping.
+
+## Shadows
+
+The sun (or moon) casts three cascaded shadow maps around the car: a crisp near cascade 36 m
+across, a mid cascade 100 m across and a far one 260 m across, each placed ahead of the car along
+the camera's view (`SUN_CASCADES` in `scene.js`). Their sizes are fixed and their centres snap to
+whole texels, so they neither shimmer as the camera turns nor crawl as the car moves. Each pixel
+takes its shadow from the finest cascade that covers it, blends across a band at each cascade's
+edge, and the far cascade fades out instead of cutting off. The near cascade is redrawn every
+frame, the mid every second frame and the far every fourth; any cascade that jumps (a camera
+change or a replay seek) or whose light turns is redrawn at once. Filter width and normal offset
+follow each cascade's texel size, so the penumbra is equally soft in all three. Under cloud the
+penumbra widens and shadows pale; when the key light is too faint to show a shadow (moonlight
+behind cloud) no shadow passes are drawn. Under a broken fair-weather deck, cloud shadows drift
+across the streets, roofs and cars with the wind the sky's clouds move on.
+
+The cascades are three directional lights sharing one direction; the first carries all the light.
+A patch to Three's `lights_fragment_begin` chunk picks the cascade per pixel in any scene with
+exactly three shadowed directional lights, and leaves other scenes on Three's own path.
+
+## Night lighting and weather
+
+After dark the nearest street lamps (up to 20) and the headlights of the 8 road vehicles nearest
+the camera (the driven car's among them) are evaluated per pixel in the road, sidewalk, curb, paint, lawn, roof, facade, foliage and car-paint
+materials (`static/js/render/night-lights.js`), through each material's own BRDF, so wet asphalt
+shows real highlights instead of being washed out by flat additive decals. A lamp throws its light
+down and out over the street; a dipped beam spreads wide below the horizon and a high beam reaches
+further, and the road takes a beam at no less than half its head-on strength so the lit road ahead
+reads as it does from a driver's seat. Lamps fade into and out of this set as the camera moves (`citylights.js`); further lamps
+keep a cheap pool of light on the ground that fades in only where the per-pixel light fades out.
+Facades and car paint keep the driven car’s real spotlights and skip its matching analytic beam.
+This prevents a white vehicle in the beam from losing its bumper and wheel edges. On the road,
+the analytic beam spreads the foreground light over the first four metres to protect the
+markings and returns to its original brightness at 22 m. Hiding the car in Photo mode
+also removes its light pool and tire spray.
+
+A small specular highlight can otherwise spread a veil across the hood camera at night.
+The [bloom pass](../../static/js/render/post.js) keeps highlights unchanged through a peak
+linear channel value of 8. Brighter highlights approach 16 in the blurred image, scaling
+all channels together to keep the colour. The unblurred reflection keeps its brightness.
+Compare the [same night crossing](../validation/graphics-2026-12-12/README.md#the-view-through-the-windshield).
+
+The six nearest lamps are also real point lights for other scenery and people, and each fades out
+before it moves to another lamp. Lamps differ a little in colour temperature. A power cut puts all
+of it out at once.
+
+In mist, rain and snow each lamp head wears a soft halo, the driven car's headlights show as faint
+beams in the air, and rain, snow and tyre spray glitter where a lamp or headlight shines through
+them (drops between the eye and a low sun glitter too). Precipitation takes the light of the sky
+it falls through, so it is dim at night except where it is lit, and the wind gusts slowly. Low
+draws half the drops and flakes; Ultra draws more. Rain darkens and glosses roofs, lawns and
+foliage as well as paving. Snow lies in drifts and bare patches on fixed surfaces (most thinly on
+plowed roads) and throws a cool, bright light back up.
+
+`scripts/render_looks.py` screenshots the driving view at a list of times and weathers (for
+example `--looks night:rain,golden:dry`) against any running server, for before-and-after
+comparisons.
+
+## Grading, cameras and detail
+
+On High and Ultra, a grade pass after tone mapping sets contrast, saturation, a time-of-day tint
+(warm at golden hour, cool at night) and a soft vignette. It also adds a ±½-step dither that removes
+8-bit banding in smooth sky gradients.
+
+The **chase** camera trails the car along a heading that follows the car's with a short lag, so a
+turn swings the view round behind the car instead of dragging it sideways. It pulls back, rises and
+widens its lens slightly with speed, and aims a little way into the curve the car is driving
+(`static/js/render/chase-camera.js`). A wall, trunk or post between the car and the camera
+pulls the eye in. It eases back once clear and can dip under foliage. Turning camera motion
+off removes speed and turn effects and applies clearance immediately. A replay seek clears
+the previous obstruction while retaining framing for the recorded speed. The hood view
+keeps its own physical line of sight, including parked vehicles. The 360° camera glides
+to the distance a wheel or pinch asks for.
+
+The **cinematic** camera cuts automatically between six shots: a roadside camera the car sweeps
+past, a low bumper chase, a slow helicopter orbit, a tracking shot from ahead, a wheel-height
+side profile and a low hero shot from ahead on a long lens. The chase shots follow a reversing car
+from its front, and the low shots keep their height to the vehicle's. **Photo mode** (`O`) pauses the world and hides the HUD. If you open it during replay, it holds the
+exact pose between checkpoints. Closing it restores the previous weather and playback state.
+You can frame the car with
+the free, cinematic, chase or hood camera. Sliders set exposure (±2 EV), contrast, saturation,
+vignette, field of view (20° to 100°, or the camera's own) and time of day; **Natural**, **Vivid**,
+**Moody**, **Muted** and **Faded** set the four grades at once. **Guides** overlays the rule of
+thirds, the golden ratio, a centre cross, or a square or 4:5 crop. With the view focused, Space
+saves, `H` hides the panel, `G` changes the guide, the arrows orbit and `+` / `−` zoom; a gamepad
+moves through the panel and `B` leaves. **Save photo** downloads the rendered frame as a PNG at the
+canvas resolution and names the file; **Copy** puts it on the clipboard where the browser allows
+images there. The controls and guides are never included. Leaving photo mode restores the previous
+camera, field of view, look and pause state, and shows the car again if **Show the car** hid it.
+A 2× photo uses twice the drawing-buffer width and height unless either would exceed
+8,192 px. Save, Copy and Share capture the pixels before returning the live view to its
+original size. The exported street is opaque. At a leaf edge, alpha selects
+which samples show the leaf and the sky fills the others. The red lane and its lettering
+blend with the road without making the photo see-through.
+Photo mode also has a 3 or 10 s self-timer, **Crop to guide**
+(square, 4:5 or the 2.39:1 cinema guide), **Stamp place and time**, buttons that jump to dawn,
+noon, golden hour, dusk or night, `[` / `]` for the look presets, comma and full stop for a quarter
+hour and `R` to reset the look, a strip of the session's last six photos, **Share** where the
+browser shares files, and a shutter sound. It remembers the last look and the saving options
+(`static/js/ui/photo-mode.js`).
+
+Car bodies are lofted (`static/js/render/car-loft.js`): each of the six styles is a run of rounded
+cross-sections along its side profile, as tall as the profile and as wide as a plan view with rounded
+nose and tail corners, with a crowned hood and flanks that lean in toward the roof. The greenhouse is
+lofted the same way, so the windshield and rear glass curve across the car, and the painted roof is
+a skin a few millimetres over its top. Sedans and coupes have a trunk lid recessed between the rear
+fenders. Every body has door shut lines, dark wheel-arch liners, a rear diffuser (four strakes on the
+coupe), a lower front intake, a high-mounted stop lamp, side repeaters on the mirrors and exhaust
+tips. Trim, pillars and lamps are placed on the lofted surface. Merged car parts are indexed and keep
+named vertex ranges (`geometry.userData.parts`). The driver's hood has pressed creases. Each
+tire has a contact shadow. The Wipers setting controls the exterior and cockpit blades
+together in rain and snow.
+
+[Rear bodywork](../../static/js/render/car-fascia.js) gives each style a different set
+of lamp outlines, a shaped bumper and an inset for the plate. The driver gets a fictional
+mountain plate that lights up at night. The centre stop lamp on both the driver and moving traffic stays dark
+under the position lights. The brake lamps follow signed longitudinal acceleration,
+including when backing up. In a live drive the lamps stay lit across the display
+frames between physics ticks and fade out on release. Replay shows the recorded state
+immediately at each checkpoint.
+
+The garage models have a full cabin behind the glass. The seat height and backrest
+angle set the driver's head position. The arms reach the steering wheel at nine and
+three o'clock and the driver's heels stay on the floor. The coupe has a lower seat
+under its sloping roof. Parked and moving street cars have opaque windows and skip
+the interior geometry.
+
+The nearest parked vehicles use the same rear panels as traffic. When their wheels
+get smaller on screen, flat spokes keep the gaps in each rim visible. The simpler
+body retains the lamp lenses, dark pockets, bumper, mirror mounts and window frames.
+The distant silhouette keeps the dark shapes at the grille and tail. About a third
+of parked cars rest with
+their front wheels turned toward the kerb. A car leaving a bay gets a new traffic
+ID. If it has no explicit body style, the renderer matches the original vehicle at
+the stationary rear axle and keeps its body when the car moves, parks again or
+reappears on a replay seek. The [opening door](../../static/js/render/car-door.js)
+takes its panel height, glass and windshield slope from the same body. The frame,
+armrest and edge reflector move with the door. The sill and seat stay with the car.
+While signalling, the driver straightens the parked wheels
+as the remaining gap wait drops from one second to half a second. Actual wheel
+steer and forward motion take precedence. This leaves the recording unchanged.
+
+Pedestrians wear seeded toques or caps, children have proportionally larger heads, people standing
+still shift their weight, runners lean in with bent elbows, and a person knocked down lies on the
+road surface. During a steady stride the planted shoe moves back as far as the body
+moves forward. The toe slopes down from the cuff and the sole stays flat during
+the planted part of the step. The lower limbs have rounded ends that cover the
+join at a bent knee or elbow. Two small contact shadows fade as the feet lift. On a tight turn or as a
+person changes pace the stance can still slide slightly.
+
+A cyclist's palms follow the steering angle, except when the rider signals. Shoes
+follow separate level pedals. At a stop the left shoe steps clear of the pedal,
+the knee bends to suit the rider's height and the sole rests flat on the street.
+Some bikes carry mudguards and a rack. Review uses the recorded acceleration to
+choose whether a rider coasts, pedals or stands. A seek resets the crank angle.
+[Compare the strides, gestures and grips from eight metres away](../validation/graphics-2026-12-12/README.md#people-at-eight-metres).
+
+A crossing guard turns the STOP sign towards traffic when the crossing opens.
+The lift takes 0.3 seconds and follows the recorded phase of the crossing. On
+the way back the sign stays readable until the guard reaches the sidewalk.
+The guard's right arm follows the shaft, including during a turn. Guards and
+flaggers wear reflective bands and keep their paddle hand free of umbrellas.
+
+Emergency vehicles, snow plows and collection trucks wash the road with the colour of their lit
+beacons, most visibly at night. Buses and streetcars light their cabins after dark, and the
+reflective bands on cones, barrels and police officers' vests shine at night.
+
+Candidate paths fade toward their ends, the chosen path carries direction chevrons, and the route
+behind the car dims. The destination pin grows with distance so it stays readable. In the
+perception view the visibility footprint follows the car every frame and eases between its
+quarter-second samples, has an outlined edge, and hidden road users are outlined with dashes as
+well as in red.
+
+[Parked cars change detail by projected size](../render-performance.md#projected-detail-and-shadow-casters),
+individually on both render paths. Trees change by distance. Each transition has separate
+inward and outward limits so small camera movements do not repeatedly switch the geometry.
+
+With multi-draw, [parked cars and trees](../render-performance.md#the-first-view-of-kitsilano)
+share material batches across the map centre. The renderer still tests each car and tree
+against each camera. Signals, sign posts and backs, and street lamps share a shadow
+draw. The printed sign faces cast their own shadows through the outlines of the signs.
+On both rendering paths, a shadow camera can skip an entire block of distant scenery
+when it sees only the gaps between buildings.
+
+`__jev.view.setDetailScale(2)` doubles every transition distance on either rendering
+path. Pass `1` to restore the defaults. After the next frame, `__jev.view.lodReport()`
+lists the controller count (`chunks`) and logical instances per level (`levels`). The
+four slots hold full detail, flat spokes, simplified shells and silhouettes. A tree
+uses only the first and last slots. Each object counts once before camera culling.
+Cars that have pulled out count nowhere in this report.
+
+Where the browser offers `WEBGL_multi_draw` (Chromium does), trees, parked cars, moving traffic,
+road layers and building walls draw through multi-draw batches: one draw per material for a wide
+area instead of one per chunk, with each object culled and given its detail level on its own. Other
+browsers keep the instanced chunks. The wet-road mirror skips the ground layers (they face away
+from it), props narrower than a texel and objects hidden by the street fog. The
+skyline uses its own haze and stays visible across the street fog boundary. Shadow casters
+outside the mirror stay in the lights' views. In rain, raindrop rings ripple the reflections
+in standing water near the camera.
+
+Bicycles' rigid parts, every car's paint (whatever its colour) and the driven car's wipers draw
+through the same moving-traffic batches, with paint in the instance colour; every braking car's glow
+is one instanced draw; and past 150 m a bicycle leaves out its spokes, cranks and mudguards. Street
+lights batch per material, every regulatory sign's posts, backs and printed faces (from one atlas)
+are a mesh each, turn-restriction signs draw from atlas pages, and a road closure's props merge by
+material. Ultra's depth prepass leaves out what lies deeper than the occlusion's 160 m fade and
+props smaller than half a prepass texel. See [rendering performance](../render-performance.md#bicycles-road-furniture-and-pass-culling-2026-11-29).
+
+## Surfaces and buildings
+
+Ground and building surfaces carry procedural normal and roughness maps, generated at startup
+in `static/js/render/textures.js` from height fields that tile exactly like the colour maps they
+sit on (no image assets). Asphalt shows its coarse aggregate, with pale stones polished smooth.
+Sidewalk slabs have recessed tooled joints and a broom finish, and curbs have a control joint
+every 3 m. Shingle courses step down the roof and flat roofs show their membrane laps. The
+asphalt shader also knows where each fragment lies across the street: every lane has two
+darker, smoother wheel paths, which shine first in the rain. Thin bands of black crack sealant
+run over a 48 m pattern, and grime gathers along the gutters. Lane paint wears through in
+patches. Lane lines turn solid for the last 30 m before a signal's stop line. Storm-drain
+grates sit in the gutters before the corners, manhole lids in the lanes, and some streets have a
+darker patched utility cut.
+
+Each building wears one of three facade styles for its kind: houses in lap siding, cedar shakes
+or stucco; apartment and shop blocks in painted render, brick with stone lintels, or a glass
+curtain wall. The styles share one texture atlas per kind, so they add no draw calls. A block
+shows the tile's shop fronts on its ground storey only; every storey above repeats the tile's upper
+floors ([tower shop windows](../validation/street-follow-ups-2026-12-14/tower-shopfronts/README.md)). A fine
+1.2 m detail map adds the boards, shakes, brick coursing and mortar in the normals and colour,
+and the facade's own normal map sets glass back in its opening behind raised trim and sills.
+Behind each window the shader traces a ray into a room one bay wide and one storey deep
+(interior mapping), so windows show walls, floor, ceiling and sometimes drawn curtains with
+parallax at no geometry cost. After dark, rooms light up one by one as night deepens. The pattern
+is seeded in world space by each wall and bay, so neighbours never share it. A few windows flicker with a
+television, and shop windows stay lit.
+
+The [commercial street views](../validation/storefronts-2026-12-13/README.md) show how
+shops fit the local street. Kitsilano has low shop rows beyond the surveyed buildings.
+In Toronto, several windows can share a canopy and a projecting sign. In Calgary,
+market stalls keep open sites visible from the road. The names and window displays
+are fictional. These details affect the view only.
+
+Flat roofs sit inside a parapet and carry a stair penthouse, air handlers and vent stacks. Blocks
+have a cornice, or a slim coping on a curtain wall. Elsewhere, street-facing shops get
+an awning over each ground-floor window. Pitched roofs have a ridge cap. Soffits, fascias with
+gutters and a downspout finish their eaves. A gable end keeps only the windows that fit whole
+under its slope; the rest of that row is plain wall ([gable windows](../validation/street-follow-ups-2026-12-14/gable-windows/README.md)). Sign faces are retroreflective and shine back in
+their own colours at night; Montréal and Québec City stop signs read ARRÊT. Skyline silhouettes
+outside the map merge into one mesh per material and light their windows at night. Behind
+Kitsilano, a paler second range stands behind the North Shore mountains. The lit streets of the
+North Shore climb their lower slopes after dark, and the high ground catches the low sun.
+
+Road layers share a stable ground depth. Wet reflections no longer sample their own render
+target, and reflection and main passes share the same shadow maps and scenery detail within
+each frame. These changes address road flicker, inconsistent shadows and wet-rendering errors.
+
+Street-name and speed-limit signs use correctly proportioned printed rectangles, bolder street
+lettering, padded atlas cells and up to 8× anisotropic filtering. Text reads correctly from
+both sides. The signs keep their shared 2048² atlas and batched meshes. Driving instruments,
+the drive coach, incident panel and windshield trim are opaque, and persistent HUD panels
+avoid backdrop blur, so green scenery cannot bleed through the opaque surfaces.
+
+HUD text and statistics refresh at most 10 times per second and skip unchanged DOM writes.
+The decision card rebuilds only when a decision or autopilot state changes. These changes
+reduce DOM work while physics and pilot decisions keep their existing cadence.
+
+| Preset | Rendering |
+|---|---|
+| Low | Direct rendering at 1× pixel ratio, three 1024² shadow cascades, half the rain and snow, no post-processing or wet reflections |
+| High | 1× pixel ratio, 4× MSAA, three 2048² shadow cascades, bloom, SMAA and quarter-size wet reflections |
+| Ultra | Up to 2× pixel ratio, 4× MSAA, three 2048² shadow cascades, more rain and snow, ambient occlusion from a half-size depth prepass and half-size wet reflections |
+
+High is the default. URL options also work, for example
+[Victoria in rain at night](http://localhost:8322/?map=victoria&weather=rain&time=night&quality=high).
+Time accepts presets or a clock value such as `?time=17:45`.
+
+For a local performance report, add `?stats=1` and open **Settings → World → Drive timing**.
+Expand [Startup](../validation/startup-2026-12-13/README.md) to compare loading the streets,
+building the scene and submitting the first frame. Save the report before leaving the page.
+
+Measured GPU work fell in the recorded rendering comparisons, but the high preset also uses
+fewer pixels and effects than the earlier version. Those measurements do not establish a
+frame-rate guarantee or an equal-quality speedup. See [rendering measurements, tradeoffs and
+profiling instructions](../render-performance.md).
+
+## Parks, water, street furniture and the street's wear
+
+The parks layer beside each map pack (`map.parks`) is drawn in 3D (`static/js/render/parks.js`),
+not only on the minimap. Parks and mapped grass are mown lawns over the base grass: mowing stripes
+4.5 m wide run along each park's long side, lighter seen along the lay of the grass and darker
+against it, so they swap as the camera goes round; a rougher, unmown fringe runs inside each park's
+edge. Gardens are planted beds of mulch, foliage and flowers. Parks over 5,000 m² have gravel
+footpaths along the diagonals of their bounding rectangle, kept inside the park and clear of trees,
+buildings and water, with the grass trodden pale either side, benches facing the path, litter bins
+and lanterns that glow after dark. Ponds, lakes and rivers are water inside a band of wet shore;
+a river the download cut off at its edges, which comes as its two unclosed banks, is joined into
+one outline the short way across (`joinBanks` in `water.js`), so Saskatoon's South Saskatchewan
+runs through the map, and the filler city outside the map keeps out of it. All open water, the sea
+around Vancouver included, shares one material (`waterMaterial`): two copies of a ripple normal map
+scroll across each other in world space and fade with distance, rain roughens it, and it is lighter
+over the shallows near a shore (English Bay's beaches among them). Larger parks have a playground (swings and a slide on wood chips) and picnic tables where there is room clear of trees,
+paths, buildings and water (`parkGrounds`). Ponds have patches of reeds and cattails along their banks
+(`reedBeds`) and ducks paddling on them, and by day gulls wheel over the coastal cities (`birds.js`).
+Everything here is render-only.
+
+### Harbour edges
+
+The coast layer (`map.coast`, `jev/osm/coast.py`) adds the sea outside Vancouver and dresses the
+waterfront where a street runs along a harbour (`static/js/render/harbour.js`). The sea is the water
+to the right of OSM's coastline, clipped 1.5 km past the map, so Halifax looks across the harbour to
+Dartmouth's shore and Victoria's Inner Harbour lies under the Johnson Street Bridge. A `quay` is
+coastline within 120 m of a pack street and 150 m of a pier, quay or breakwater, at least 3 m from
+the asphalt and out of buildings. It gets a granite coping 0.28 m above the water, a timber
+boardwalk behind it as wide as the ground allows (up to 6 m, clear of the footway and buildings), an
+iron railing that opens every 30 m at a berth with a bollard, and lamp standards every 24 m that glow
+after dark. Mapped piers become timber decks with bollards along the edges that face open water.
+Small sailboats, work boats and the occasional two-masted schooner lie alongside berths where the
+water beside them is open. Beyond the surveyed map, where the filler city would lay lawn between
+a street a quay lines and the harbour, the waterfront is a paved apron of granite setts with a stone
+edge to the water: land within 150 m of a quay or wharf, where the distances to that street and to the
+shore add up to at most 160 m, and 5 m clear of every street's asphalt. Inside the map the parks,
+buildings and ground stay as mapped. All of this is stylised, placed from hashes of the positions and the
+same in every harbour town. A park or beach shore with no harbour works, coastline under a bridge
+and a causeway's kerb are left as they were. Vancouver keeps its hand-drawn English Bay. The filler
+city keeps off the sea, the quays, their aprons and the wharves. The harbour costs at most four draws (water,
+decks, iron and boats, lanterns) and one shadow caster. Like parks, it is render-only. The layer
+is outside the map's fingerprint (`simulatedPack` in `brain/recording.js`), so recordings,
+benchmarks and replays are unchanged.
+
+Street furniture (`furniture.js`) stands in the boulevard, or at the curb edge of the sidewalk on
+streets without one, off the walking line and clear of the trees, posts, porches, driveways and
+crosswalks the simulation knows about: fire hydrants near most corners; wooden utility poles every
+40 m or so along one side of the side streets, some with a transformer, carrying three power
+conductors and a telephone cable that sag between them (one set of lines for the map); and on the
+arterials mailboxes, litter bins, bike racks, planters, newspaper boxes and, along parking lanes,
+pay stations. Each signalled junction has its steel controller cabinet at a corner, about one
+residential block in ten a little free library, and small parties of crows sit on some of the wires.
+
+One spacing rule (`fixture-spacing.js`) keeps the roadside fixtures apart. Street lamps, wire poles
+and park lanterns each claim 2.5 m of curb on either side, so two of them stand at least 5 m apart.
+The street lamps come from `map/scenery.js`. The simulation reads them as obstacles and for the
+high-beam check, so they never move. A wire pole or lantern whose claim overlaps another shifts along
+the curb by up to 6 m, or is left out. A manhole lid keeps clear of lane lines, gutters and other
+carriageways' raised curbs. On divided roads, it tries the other lanes before it is left out. The
+[fixture-spacing notes](../validation/street-follow-ups-2026-12-13/fixture-spacing/README.md) count
+the changes on every map.
+Bridges and overpasses from the bridges layer (`bridges.js`) get concrete parapets
+with steel railings along the outer edges of their sidewalks (left out where a road passes under the
+deck, since the world is flat) and steel expansion joints across both ends of the deck.
+
+The road shader knows more about the street. The 0.3 m gutter along each curb is a concrete pan
+with a crisp seam to the asphalt, a dark and glossy oil-drip stripe runs down the middle of each
+lane, and each street has its own surface age (`streetAge` in `roads.js`; arterials are resurfaced
+more often): new asphalt is dark and even, old asphalt pale and grey with more stone showing. In
+rain, water stands along the curbs; in snow, traffic wears tyre tracks through the snow in each lane
+and slush banks up in the gutters (a surface sets `SNOW_TRACK`, which `snowable` in `weather.js`
+applies to its drifts). Sidewalk slabs differ a little in tint, carry scattered stains, hold puddles
+in rain and show a trodden line down the middle in snow. Signal and mid-block
+crossings have tactile plates and flush curb ramps at both ends. In snow a band
+of exposed asphalt follows each crossing from one gutter to the other. It draws
+above junction fills and coloured asphalt, below the paint. The shader adds
+snow after the cracks and surface wear so they show through only where the
+snow is thin. Where two bands meet, the darker one shows through. The tactile plates keep less snow than the paint around them.
+The driven car leaves narrow tracks through the snow. On a straight the tyres
+follow the same pair of lines. The front tracks separate on a turn or slide
+according to the motion of the two axles. A replay seek clears the trail.
+Driveway letdowns follow the same curb profile. Rails have polished heads over rusty
+sides on stone ballast and weathered ties.
+
+[Street entrances](../validation/graphics-2026-12-12/README.md#doors-windows-and-planting)
+fit the window bays of the mapped buildings. Montréal has paired doors where
+the eaves leave room and a wide walk reaches the sidewalk. Winnipeg has
+projecting sills and stone reveals around brick windows. Porch paths avoid
+hedges, other houses, driveways and solid street scenery. The clipped hedges
+taper towards the top. Street trees lean slightly above the mapped root and
+stand in rings of bark mulch. These details are generated for the view.
+
+Buildings gained balconies on the street walls of most apartment blocks (steel railings, or frosted
+glass on curtain walls) in columns over the facade's bays, a fascia sign above each shop awning
+that lights up after dark, a lit lobby entrance under a canopy on blocks without shops, porch lamps
+beside house doors (on at about two houses in three), chimney caps and flue pots, an old TV
+antenna on about one house ridge in eight, solar panels on sunny gable slopes and red
+aircraft-warning lamps that flash at night on roofs of 45 m and more. North-facing roof slopes
+grow moss. Facades weather: dirt streaks below the sills, splash-back along the foot of the wall,
+and in rain the wall a shade darker and glossier. Lit windows vary between warm incandescent,
+halogen and cool LED light. After 23:00 rooms go dark one by one until about one in five is lit in
+the small hours, coming back on from 05:00, and shop windows dim to a night light from 21:00 to
+07:00 (`lateness` in `atmosphere.js`). Some lower flat roofs have skylights, some lit after dark; some
+mid-rise roofs fly a maple leaf flag (`flags.js`); and while it snows, smoke rises from the chimneys of
+houses with a fire lit (`chimney-smoke.js`). Bulk carriers wait at anchor in English Bay beyond the
+Vancouver maps, with their deck lights on after dark (`anchoredShips` in `surroundings.js`). About a fifth of the broadleaf trees have begun to turn for autumn and
+drop leaves beneath them. Leaves glow when the sun is behind them, and rain soaks the trunks dark.
+
+`scripts/render_looks.py` takes `--map`, `--at X,Y,HEADING` (to frame a park, a bridge or a river)
+and `--jpeg QUALITY` for compact documentation shots, and counts a shader that fails to compile as
+an error.
+
+## Camera options
+
+The camera control steps through six views (chase, 360°, hood, top, far, cinematic); `view.toggleCamera(-1)` steps back. Two more views are reached by name: `view.setCamera("rear")` looks back from the top of the rear window, and `view.setCamera("wheel")` sits low beside the front wheel on the driver's side. `scripts/render_looks.py --camera rear` shoots them.
+
+Rules every view follows (`static/js/render/camera-lens.js`):
+
+- **Portrait windows.** Most cameras widen the vertical lens until the view across reaches 50 degrees or the lens reaches 85 degrees. The hood camera is close to the crossing. It widens gradually from a square view to 70 degrees across at 3:4 and narrower, capped at 115 degrees vertically. This keeps both sides of the street between the pillars on a 390 × 844 phone. Landscape windows and the lens chosen in photo mode stay unchanged.
+- **Clip planes.** The overhead view's near plane is 20 m and the far view's 1 m; the others keep 0.3 m. From 130 m up this makes the depth buffer over 60 times finer at the road. Beside a tower the overhead camera climbs to 25 m above its roof, and while it is still climbing the near plane moves in so the roof is not cut open.
+- **A car with no finite pose** keeps the last good view, and a car placed somewhere else (a replay seek, a restart) is cut to instead of flown to.
+
+`?quality=` starts the page in a graphics preset (`low`, `high`, `ultra`), whatever the capitals: `?quality=Ultra` works too.
+
+Options, set on the view (`window.__jev.view` in the console):
+
+| Option | What it does |
+|---|---|
+| `view.chaseDistance = 1.4` | The chase camera sits further back and higher (0.6 to 1.8; 1 is usual). |
+| `view.topHeadingUp = true` | The overhead view turns with the car instead of keeping north up. |
+| `view.orbit.lookFrom("front-quarter")` | The 360° view looks from a named place: `rear`, `front`, `left`, `right`, `front-quarter`, `rear-quarter`, `above`. |
+| `view.orbit.nudge(0.1, 0)` | Turns the 360° view by angles in radians, for keys or a stick. |
+| `view.orbit.state()`, `view.orbit.restore(state)` | Save a 360° framing and put it back. |
+| `view.orbit.setTurntable(false)` | Stops the slow turn round a standing car. |
+| `view.cinematic.setShots(["aerial", "hero"])` | Keeps the cinematic director to chosen shots; `setShots()` restores all of them. |
+| `view.cinematic.setPace(2)` | Holds each cinematic shot twice as long (0.25 to 4). |
+| `view.nextShot()` | Cuts the cinematic view to its next shot now. |
+| `view.setDetailScale(2)` | Keeps scenery detailed out to twice its usual distance (0.25 to 4). |
+| `view.setViewport(1280, 720)` | Draws at a fixed size; `setViewport()` follows the window again. |
+
+With camera motion reduced, the cinematic shots still cut but none moves on its own: the helicopter holds its place, the profile shot holds the middle of its dolly, and the camera steps with the car.
+
+`view.cameraState()` returns the camera as plain data in sim coordinates (position, look point, heading, pitch, lens, view across and clip planes). `view.worldToScreen(x, y, z)`, `view.screenToGround(px, py)` and `view.groundFootprint(reach)` convert between the screen and the ground (`static/js/render/screen-space.js`). `view.report()` gathers the camera, the preset, the light, the shadows, the scenery detail, the scene's census and memory and the [scene inspection](../render-performance.md#scene-inspection) in one record.
+
+## Viewer check
+
+[`/viewer-check`](http://localhost:8322/viewer-check) (`viewer-check.html` in the
+[browser demo](../browser-demo.md)) runs the [motion clip worksheet](../validation/graphics-2026-12-12/recognition/README.md)
+in the browser, so a new viewer needs no downloads or written sheet. The viewer confirms their
+device, browser and screen, which the page fills in from the browser. They watch clips A to H in
+order, once each at normal speed with no controls. After each clip they say who moved or waited,
+where the risk was and any light change with its time, and can mark each answer unclear. Next they
+match the two clips of each moment and replay each pair, this time with controls. For each pair they
+say which version, if either, made the event easier to recognise and the first visual detail that helped.
+
+- **Nothing leaves the browser.** Progress is saved in `localStorage` when the browser allows it,
+  and the page still works without it. After submitting, the viewer downloads
+  `viewer-check-<time>.json` or copies the same JSON. The page requests only its own files.
+- **The key stays hidden until the answers are in.** The page fetches `key.json` and loads
+  `static/js/ui/viewer-check-score.js` only after submission locks the answers. The viewer can then
+  show the recorded events and how many pairs they matched.
+- **The clips stay in one place.** The local server serves the eight clips and the key from the
+  documentation folder at `assets/viewer-check/` (`VIEWER_CHECK_FILES` in `jev/config.py`). The demo
+  build copies the same files there, about 5.3 MB. The page holds each clip in memory before it
+  plays, so the single viewing never stops to download.
+- **The file** has `format: "jev-viewer-check/1"`, a random response ID, the start, submit and export
+  times, the answers in clip order with any fields marked unclear, the four pairs with the preferred
+  clip (or `neither` or `unclear`), the notes, and the environment. The environment keeps what the
+  viewer typed beside what the browser reported (`detected`: viewport, pixel ratio, reduced motion,
+  H.264 support). `static/js/ui/viewer-check-data.js` builds and validates it.
+- **Phones and keyboards.** The page fits a 390 × 844 portrait screen, plays clips inline, moves focus
+  to each step's heading and labels every field. It plays a clip only when the viewer presses
+  Play. With reduced motion it says so, and it never scrolls smoothly.
+
+Tabulate the files viewers send back:
+
+```sh
+node --experimental-default-type=module scripts/viewer_check_tally.mjs answers/*.json
+node --experimental-default-type=module scripts/viewer_check_tally.mjs answers/*.json --json tally.json
+```
+
+The tally prints Markdown tables. For each moment it gives the pairs matched and which version viewers
+preferred. It counts how often the expected cues appear in the answers for the original and revised
+clips, such as a person, the door or a signal. It also counts unclear fields per version and how far
+stated brake-light times at the crossing are from 0.92 s. Incomplete files are listed and left out,
+and a response downloaded twice counts once. The cues are keyword matches, so read the answers before
+drawing conclusions. `scripts/test_viewer_check.mjs` checks the answers, export and scoring, and
+`scripts/browser_viewer_check.py` runs the page on desktop and phone.

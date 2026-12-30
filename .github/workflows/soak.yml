@@ -1,0 +1,210 @@
+name: City interaction soak
+# Report-only while city failures are being triaged (ROADMAP.md 1.6/1.7): a failing leg does not turn
+# the run red (continue-on-error). The summary job lists every leg's failed routes in the run summary
+# and as warning annotations (scripts/soak_summary.py), so they stay visible.
+on:
+  schedule:
+    # Thursdays, so it never shares runners with the Monday benchmark (bench.yml), which ran twice
+    # as slow when both ran at once.
+    - cron: '43 9 * * 4'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One soak at a time: a manual run started during the scheduled one waits for it instead of sharing
+# runners with it (two runs at once slow each other, as the schedule note above records).
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    name: City maps/seeds and feature pairs, shard ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    # (the slowest leg took 15½ min on Namespace's runners; GitHub's standard runner is about twice as slow)
+    timeout-minutes: 60
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      # The leg's artifact name; scripts/soak_summary.py expands these LEG lines to list every leg.
+      LEG: soak-${{ matrix.shard }}
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Name the leg
+        run: echo "$LEG" > leg.txt
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Start the local server
+        run: |
+          PORT=8381 uv run --locked server.py > server.log 2>&1 &
+          bash .github/workflows/wait-for-local-server.sh 8381 /bench "$!"
+      - name: Rules, city samples and every covering row
+        run: >
+          node --experimental-default-type=module scripts/soak.mjs --port 8381
+          --maps kitsilano,toronto,calgary,victoria --seeds 1,2,3 --count 2
+          --shard "$SHARD" --shards 8 --json soak.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ env.LEG }}
+          retention-days: 14
+          path: |
+            leg.txt
+            soak.json
+            server.log
+
+  # The eight maps the soak above leaves out, with the same settings (ROADMAP 1.8): driving them by
+  # hand on 6 December found five failures the weekly soak could not see
+  # (docs/validation/other-maps-soak-2026-12-06.md). The covering rows run on the first map,
+  # Mount Pleasant.
+  other-maps:
+    name: Other maps and feature pairs, shard ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      LEG: other-maps-${{ matrix.shard }}
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Name the leg
+        run: echo "$LEG" > leg.txt
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Start the local server
+        run: |
+          PORT=8381 uv run --locked server.py > server.log 2>&1 &
+          bash .github/workflows/wait-for-local-server.sh 8381 /bench "$!"
+      - name: Rules, city samples and every covering row
+        run: >
+          node --experimental-default-type=module scripts/soak.mjs --port 8381
+          --maps mount_pleasant,montreal,ottawa,quebec_city,halifax,winnipeg,edmonton,saskatoon
+          --seeds 1,2 --count 2 --shard "$SHARD" --shards 8 --json soak.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ env.LEG }}
+          retention-days: 14
+          path: |
+            leg.txt
+            soak.json
+            server.log
+
+  park-night:
+    name: City ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: dry parking, weather: dry, options: '--park 1' }
+          - { label: dry 23h30, weather: dry, options: '--hour 23.5' }
+          - { label: dry 06h30, weather: dry, options: '--hour 6.5' }
+          - { label: fog 23h30, weather: fog, options: '--hour 23.5' }
+    env:
+      LEG: city ${{ matrix.label }}
+      WEATHER: ${{ matrix.weather }}
+      OPTIONS: ${{ matrix.options }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Name the leg
+        run: echo "$LEG" > leg.txt
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Start the local server
+        run: |
+          PORT=8381 uv run --locked server.py > server.log 2>&1 &
+          bash .github/workflows/wait-for-local-server.sh 8381 /bench "$!"
+      - name: Rules, Kitsilano, suite seed 1
+        run: |
+          read -r -a arguments <<< "$OPTIONS"
+          node --experimental-default-type=module scripts/bench_node.mjs --port 8381 \
+            --features city --weather "$WEATHER" "${arguments[@]}" --check 1 --json run.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ env.LEG }}
+          retention-days: 14
+          path: |
+            leg.txt
+            run.json
+            server.log
+
+  summary:
+    name: Soak summary
+    needs: [soak, other-maps, park-night]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # (one directory per artifact, but a lone artifact lands directly in legs/: its leg.txt names it)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          path: legs
+      - name: Failed legs
+        run: python3 scripts/soak_summary.py legs --json soak-summary.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      # The week's triage (ROADMAP "Every week"): one item per failed route, harness failure or leg
+      # without a result, each with the command that reruns it on Boat (scripts/triage.mjs). The
+      # table goes in the run summary; triage.json and a ready issue body join the artifact below.
+      # Report-only, like the soak.
+      - name: Weekly triage
+        if: ${{ !cancelled() && hashFiles('soak-summary.json') != '' }}
+        continue-on-error: true
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          node scripts/triage.mjs --soak soak-summary.json --run "$RUN_URL" --format markdown \
+            --json triage.json >> "$GITHUB_STEP_SUMMARY"
+          node scripts/triage.mjs --soak soak-summary.json --run "$RUN_URL" --format issue > triage-issue.md
+      # (a notice when no release is due and a warning when the monthly release is: ROADMAP 5.7)
+      - name: Release due
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: node scripts/changelog.mjs --due --github
+      # (the week's verdicts as JSON, kept longer than the legs, so soaks can be compared over time)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && hashFiles('soak-summary.json') != '' }}
+        with:
+          name: soak-summary
+          path: |
+            soak-summary.json
+            triage.json
+            triage-issue.md
+          retention-days: 90
